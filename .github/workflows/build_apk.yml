@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -88,17 +91,24 @@ jobs:
       - name: Get Flutter packages
         run: flutter pub get
 
-      - name: Get Flutter packages
-        run: flutter pub get
-
       - name: Generate App Launcher Icons
-        run: dart run flutter_launcher_icons
+        run: |
+          if grep -q "flutter_launcher_icons:" pubspec.yaml; then
+            dart run flutter_launcher_icons
+          fi
 
       - name: Build Release APKs
         run: flutter build apk --release --split-per-abi
 
-      - name: Upload APK Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: Favorite-Downloader-APKs
-          path: build/app/outputs/flutter-apk/*.apk
+      - name: Publish APKs to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="build-${{ github.run_number }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" build/app/outputs/flutter-apk/*.apk --clobber
+          else
+            gh release create "$TAG" build/app/outputs/flutter-apk/*.apk \
+              --title "Favorite Downloader ($TAG)" \
+              --notes "Favorite Downloader APK build"
+          fi
