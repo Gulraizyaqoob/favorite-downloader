@@ -88,6 +88,12 @@ jobs:
       - name: Get Flutter packages
         run: flutter pub get
 
+      - name: Get Flutter packages
+        run: flutter pub get
+
+      - name: Generate App Launcher Icons
+        run: dart run flutter_launcher_icons
+
       - name: Build Release APKs
         run: flutter build apk --release --split-per-abi
 
