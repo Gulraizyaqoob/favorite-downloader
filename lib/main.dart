@@ -1596,7 +1596,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 subtitle: Text(
                   file['size'] ?? '',
-                  style: const TextStyle(fontSize: 11, color: Colors.white45),
+                  style: const TextStyle(fontSize: 11, color: Colors.white54),
                 ),
                 trailing: IconButton(
                   tooltip: _t('Open in Cutter', 'کٹر میں کھولیں'),
