@@ -123,6 +123,6 @@ jobs:
             gh release upload "$TAG" build/app/outputs/flutter-apk/*.apk --clobber
           else
             gh release create "$TAG" build/app/outputs/flutter-apk/*.apk \
-              --title "Favorite Downloader ($TAG)" \
-              --notes "Favorite Downloader APK build (Android 15 + Crash Fix)"
+              --title "F Download v2 ($TAG)" \
+              --notes "Modern UI, Live Speed & %, Quality Selector (240p-4K), EN/Urdu Toggle"
           fi
