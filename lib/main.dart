@@ -1087,7 +1087,7 @@ class _HomeScreenState extends State<HomeScreen> {
     Color statusAccent;
     switch (_downloadPhase) {
       case 'fetching':
-        statusHeading = _t('Connecting to media...', 'میڈیا سے کنیکٹ ہو رہا ہے...');
+        statusHeading = _t('Fetching stream link...', 'ویڈیو لنک نکالا جا رہا ہے...');
         statusAccent = const Color(0xFF818CF8);
         break;
       case 'downloading':
@@ -1840,6 +1840,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   Row(
                     children: [
                       Expanded(
+                        flex: 3,
                         child: SizedBox(
                           height: 46,
                           child: ElevatedButton.icon(
@@ -1851,23 +1852,32 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ? Colors.black
                                   : Colors.white,
                               elevation: 0,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(14),
                               ),
                             ),
                             onPressed: _togglePlayPause,
-                            icon: Icon(_isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded),
-                            label: Text(_isPlaying
-                                ? _t('Pause', 'پاز')
-                                : _t('Play', 'پلے')),
+                            icon: Icon(
+                              _isPlaying
+                                  ? Icons.pause_rounded
+                                  : Icons.play_arrow_rounded,
+                              size: 20,
+                            ),
+                            label: Text(
+                              _isPlaying
+                                  ? _t('Pause', 'پاز')
+                                  : _t('Play', 'پلے'),
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.fade,
+                            ),
                           ),
                         ),
                       ),
                       const SizedBox(width: 8),
                       Expanded(
-                        flex: 2,
+                        flex: 4,
                         child: SizedBox(
                           height: 46,
                           child: ElevatedButton.icon(
@@ -1875,14 +1885,18 @@ class _HomeScreenState extends State<HomeScreen> {
                               backgroundColor: const Color(0xFF6366F1),
                               foregroundColor: Colors.white,
                               elevation: 0,
+                              padding: const EdgeInsets.symmetric(horizontal: 10),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(14),
                               ),
                             ),
                             onPressed: _previewSelectedRange,
-                            icon: const Icon(Icons.headphones_rounded, size: 19),
+                            icon: const Icon(Icons.headphones_rounded, size: 18),
                             label: Text(
                               _t('Preview Cut', 'کٹ حصہ سنیں'),
+                              maxLines: 1,
+                              softWrap: false,
+                              overflow: TextOverflow.ellipsis,
                               style:
                                   const TextStyle(fontWeight: FontWeight.w700),
                             ),
