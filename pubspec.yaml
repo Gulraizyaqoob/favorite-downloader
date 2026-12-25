@@ -1,7 +1,7 @@
 name: favorite_downloader
-description: Personal media downloader (Python yt-dlp) and FFmpeg audio/ringtone cutter with timeline playback.
+description: Favorite Downloader - Modern personal media downloader and FFmpeg audio/ringtone cutter.
 publish_to: 'none'
-version: 1.0.1+2
+version: 2.1.0+4
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -18,7 +18,7 @@ flutter_launcher_icons:
   android: true
   ios: false
   image_path: "assets/app_icon.png"
-  adaptive_icon_background: "#0F141A"
+  adaptive_icon_background: "#090D16"
   adaptive_icon_foreground: "assets/app_icon.png"
 
 flutter:
