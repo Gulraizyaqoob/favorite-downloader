@@ -4,6 +4,12 @@ import 'package:flutter/services.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setSystemUIOverlayStyle(const SystemUiOverlayStyle(
+    statusBarColor: Colors.transparent,
+    statusBarIconBrightness: Brightness.light,
+    systemNavigationBarColor: Color(0xFF090D16),
+    systemNavigationBarIconBrightness: Brightness.light,
+  ));
   runApp(const FavoriteDownloaderApp());
 }
 
@@ -18,8 +24,14 @@ class FavoriteDownloaderApp extends StatelessWidget {
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.dark,
-        colorSchemeSeed: Colors.tealAccent,
-        scaffoldBackgroundColor: const Color(0xFF0F141A),
+        scaffoldBackgroundColor: const Color(0xFF090D16),
+        colorScheme: const ColorScheme.dark(
+          primary: Color(0xFF00E5B8),
+          secondary: Color(0xFF6366F1),
+          surface: Color(0xFF111827),
+          error: Color(0xFFFF5A79),
+        ),
+        fontFamily: 'Roboto',
       ),
       home: const HomeScreen(),
     );
@@ -52,16 +64,28 @@ class _HomeScreenState extends State<HomeScreen> {
   StreamSubscription? _downloadSub;
   StreamSubscription? _audioSub;
 
-  // Engine & Download State
+  // Navigation & Language ('en' default, 'ur' optional)
+  int _currentTab = 0;
+  String _lang = 'en';
+  bool get _isUr => _lang == 'ur';
+
+  // Engine & Permissions
   bool _engineReady = false;
   bool _hasStoragePermission = true;
-  bool _isDownloading = false;
-  double _downloadProgress = 0.0;
-  String _statusTitle = 'انجن لوڈ ہو رہا ہے (Python + yt-dlp + FFmpeg)...';
-  String _statusDetail = 'براہ کرم چند سیکنڈ انتظار کریں';
-  String _etaText = '';
+  bool _isUpdatingEngine = false;
 
-  // Files & Cutter Timeline / Playback State
+  // Download State
+  bool _isDownloading = false;
+  String _downloadPhase = 'idle'; // idle, fetching, downloading, processing, done, error
+  double _downloadPercent = 0.0;
+  String _downloadSpeed = '--';
+  String _downloadSize = '--';
+  String _downloadEta = '--';
+  String _downloadLogLine = '';
+  String _lastSavedPath = '';
+  String _errorMessage = '';
+
+  // Cutter & Audio Playback State
   List<Map<String, String>> _downloadedFiles = [];
   String? _selectedFilePath;
   bool _isLoadingAudio = false;
@@ -75,6 +99,27 @@ class _HomeScreenState extends State<HomeScreen> {
   int _startMs = 0;
   int _endMs = 30000;
   String _cutStatus = '';
+  bool _cutStatusIsError = false;
+
+  // Video Quality Options (240p up to 4K)
+  static const List<Map<String, String>> _videoQualities = [
+    {'id': '240', 'label': '240p', 'sub': 'Saver'},
+    {'id': '360', 'label': '360p', 'sub': 'Low'},
+    {'id': '480', 'label': '480p', 'sub': 'SD'},
+    {'id': '720', 'label': '720p', 'sub': 'HD'},
+    {'id': '1080', 'label': '1080p', 'sub': 'Full HD'},
+    {'id': '1440', 'label': '1440p', 'sub': '2K QHD'},
+    {'id': '2160', 'label': '4K', 'sub': '2160p'},
+  ];
+
+  // Audio Bitrate Options
+  static const List<Map<String, String>> _audioBitrates = [
+    {'id': '128', 'label': '128 kbps', 'sub': 'Small'},
+    {'id': '192', 'label': '192 kbps', 'sub': 'Balanced'},
+    {'id': '320', 'label': '320 kbps', 'sub': 'Studio'},
+  ];
+
+  String _t(String en, String ur) => _isUr ? ur : en;
 
   @override
   void initState() {
@@ -82,7 +127,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _listenToDownloadProgress();
     _listenToAudioProgress();
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _initBackend();
+      _initApp();
     });
   }
 
@@ -98,26 +143,73 @@ class _HomeScreenState extends State<HomeScreen> {
     super.dispose();
   }
 
+  Future<void> _initApp() async {
+    try {
+      final savedLang = await _methodChannel.invokeMethod('getLanguage');
+      if (mounted && (savedLang == 'en' || savedLang == 'ur')) {
+        setState(() => _lang = savedLang as String);
+      }
+    } catch (_) {}
+
+    await _checkStoragePermission();
+    try {
+      await _methodChannel.invokeMethod('initEngine');
+      await _loadDownloadedFiles();
+      if (!mounted) return;
+      setState(() {
+        _engineReady = true;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _downloadPhase = 'error';
+        _errorMessage = e.toString();
+      });
+    }
+  }
+
+  Future<void> _toggleLanguage() async {
+    final next = _lang == 'en' ? 'ur' : 'en';
+    setState(() => _lang = next);
+    try {
+      await _methodChannel.invokeMethod('setLanguage', {'lang': next});
+    } catch (_) {}
+  }
+
   void _listenToDownloadProgress() {
     _downloadSub =
         _downloadProgressChannel.receiveBroadcastStream().listen((event) {
       if (!mounted || event is! Map) return;
       final double pct = (event['progress'] as num?)?.toDouble() ?? -1.0;
-      final int eta = (event['eta'] as num?)?.toInt() ?? -1;
+      final int etaSec = (event['eta'] as num?)?.toInt() ?? -1;
+      final String etaText = (event['etaText'] as String?) ?? '';
+      final String speed = (event['speed'] as String?) ?? '';
+      final String size = (event['totalSize'] as String?) ?? '';
+      final String phase = (event['phase'] as String?) ?? 'downloading';
       final String line = (event['line'] as String?) ?? '';
 
       setState(() {
         if (pct >= 0) {
-          _downloadProgress = (pct / 100.0).clamp(0.0, 1.0);
-          final remaining = (100.0 - pct).clamp(0.0, 100.0);
-          _statusTitle =
-              'ڈاؤن لوڈ ہو رہا ہے: ${pct.toStringAsFixed(1)}% مکمل | ${remaining.toStringAsFixed(1)}% باقی';
+          _downloadPercent = pct.clamp(0.0, 100.0);
         }
-        if (eta >= 0) {
-          _etaText = 'باقی وقت: ${_formatEta(eta)}';
+        if (speed.isNotEmpty) {
+          _downloadSpeed = speed;
+        }
+        if (size.isNotEmpty) {
+          _downloadSize = size;
+        }
+        if (etaText.isNotEmpty) {
+          _downloadEta = etaText;
+        } else if (etaSec >= 0) {
+          _downloadEta = _formatEta(etaSec);
+        }
+        if (phase == 'processing') {
+          _downloadPhase = 'processing';
+        } else if (pct >= 0 || speed.isNotEmpty) {
+          _downloadPhase = 'downloading';
         }
         if (line.isNotEmpty) {
-          _statusDetail = line;
+          _downloadLogLine = line;
         }
       });
     }, onError: (_) {});
@@ -144,7 +236,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _formatEta(int seconds) {
     final m = seconds ~/ 60;
     final s = seconds % 60;
-    return m > 0 ? '${m}m ${s}s' : '${s}s';
+    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
   }
 
   String _formatMs(int ms) {
@@ -191,9 +283,7 @@ class _HomeScreenState extends State<HomeScreen> {
       final bool granted =
           await _methodChannel.invokeMethod('hasStoragePermission') == true;
       if (!mounted) return;
-      setState(() {
-        _hasStoragePermission = granted;
-      });
+      setState(() => _hasStoragePermission = granted);
     } catch (_) {}
   }
 
@@ -204,26 +294,6 @@ class _HomeScreenState extends State<HomeScreen> {
       await _checkStoragePermission();
       await _loadDownloadedFiles();
     } catch (_) {}
-  }
-
-  Future<void> _initBackend() async {
-    await _checkStoragePermission();
-    try {
-      await _methodChannel.invokeMethod('initEngine');
-      await _loadDownloadedFiles();
-      if (!mounted) return;
-      setState(() {
-        _engineReady = true;
-        _statusTitle = 'تیار ہے (Ready)';
-        _statusDetail = 'اوپر کوئی بھی ویڈیو یا گانے کا لنک پیسٹ کریں';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _statusTitle = 'انجن لوڈ کرنے میں مسئلہ آیا';
-        _statusDetail = e.toString();
-      });
-    }
   }
 
   Future<void> _loadDownloadedFiles({String? selectPath}) async {
@@ -278,7 +348,7 @@ class _HomeScreenState extends State<HomeScreen> {
           .replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_')
           .replaceAll(RegExp(r'_+'), '_');
       final shortName =
-          cleanBase.length > 25 ? cleanBase.substring(0, 25) : cleanBase;
+          cleanBase.length > 24 ? cleanBase.substring(0, 24) : cleanBase;
 
       setState(() {
         _isLoadingAudio = false;
@@ -297,7 +367,8 @@ class _HomeScreenState extends State<HomeScreen> {
       setState(() {
         _isLoadingAudio = false;
         _audioLoaded = false;
-        _cutStatus = 'آڈیو لوڈ نہیں ہوسکی: $e';
+        _cutStatus = _t('Could not load audio: $e', 'آڈیو لوڈ نہیں ہوسکی: $e');
+        _cutStatusIsError = true;
       });
     }
   }
@@ -350,9 +421,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _seekTo(int ms) async {
     if (!_audioLoaded || _durationMs <= 0) return;
     final clamped = ms.clamp(0, _durationMs);
-    setState(() {
-      _positionMs = clamped;
-    });
+    setState(() => _positionMs = clamped);
     await _methodChannel.invokeMethod('audioSeek', {'positionMs': clamped});
   }
 
@@ -360,9 +429,7 @@ class _HomeScreenState extends State<HomeScreen> {
     final parsed = _parseTimeToMs(value);
     if (parsed == null || _durationMs <= 0) return;
     if (parsed < _endMs && parsed <= _durationMs) {
-      setState(() {
-        _startMs = parsed;
-      });
+      setState(() => _startMs = parsed);
     }
   }
 
@@ -370,122 +437,415 @@ class _HomeScreenState extends State<HomeScreen> {
     final parsed = _parseTimeToMs(value);
     if (parsed == null || _durationMs <= 0) return;
     if (parsed > _startMs && parsed <= _durationMs) {
-      setState(() {
-        _endMs = parsed;
-      });
+      setState(() => _endMs = parsed);
     }
   }
 
   Future<void> _pasteUrl() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (data?.text != null && data!.text!.trim().isNotEmpty) {
-      setState(() {
-        _urlController.text = data.text!.trim();
-      });
+      setState(() => _urlController.text = data.text!.trim());
     }
   }
 
-  void _showFormatPicker() {
+  void _showSnack(String msg) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(msg),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: const Color(0xFF1F2937),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      ),
+    );
+  }
+
+  void _showDownloadOptionsSheet() {
     final url = _urlController.text.trim();
     if (url.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('پہلے کوئی URL لنک پیسٹ کریں!')),
-      );
+      _showSnack(_t('Please paste a link first', 'پہلے کوئی لنک پیسٹ کریں'));
       return;
     }
     if (!_engineReady) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text('ابھی انجن لوڈ ہو رہا ہے، تھوڑا انتظار کریں')),
-      );
+      _showSnack(_t(
+        'Starting up, please wait a second...',
+        'ایپ تیار ہو رہی ہے، ایک سیکنڈ انتظار کریں...',
+      ));
       return;
     }
 
+    String selectedMode = 'video';
+    String selectedVideoQuality = '1080';
+    String selectedAudioBitrate = '192';
+
     showModalBottomSheet(
       context: context,
-      backgroundColor: const Color(0xFF1A222C),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
       builder: (ctx) {
-        return Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'فارمیٹ منتخب کریں (Format Selection)',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                'آپ صرف آڈیو ڈاؤن لوڈ کرنا چاہتے ہیں یا مکمل ویڈیو؟',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white70),
-              ),
-              const SizedBox(height: 20),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.teal,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
+        return StatefulBuilder(
+          builder: (context, setModalState) {
+            return Directionality(
+              textDirection: _isUr ? TextDirection.rtl : TextDirection.ltr,
+              child: Container(
+                padding: EdgeInsets.only(
+                  left: 20,
+                  right: 20,
+                  top: 14,
+                  bottom: MediaQuery.of(context).viewInsets.bottom + 24,
                 ),
-                icon: const Icon(Icons.music_note),
-                label: const Text('صرف آڈیو ڈاؤن لوڈ کریں (Audio Only - MP3)'),
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _startDownload(url, 'audio');
-                },
-              ),
-              const SizedBox(height: 12),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.indigo,
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 14),
+                decoration: const BoxDecoration(
+                  color: Color(0xFF121926),
+                  borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+                  border: Border(
+                    top: BorderSide(color: Color(0xFF243047), width: 1),
+                  ),
                 ),
-                icon: const Icon(Icons.videocam),
-                label:
-                    const Text('مکمل ویڈیو ڈاؤن لوڈ کریں (Video + Audio MP4)'),
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  _startDownload(url, 'video');
-                },
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Center(
+                      child: Container(
+                        width: 42,
+                        height: 4,
+                        decoration: BoxDecoration(
+                          color: Colors.white24,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Text(
+                      _t('Download Options', 'ڈاؤن لوڈ آپشنز'),
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.3,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      _t(
+                        'Choose format and quality before downloading',
+                        'ڈاؤن لوڈ شروع کرنے سے پہلے فارمیٹ اور کوالٹی منتخب کریں',
+                      ),
+                      style:
+                          const TextStyle(fontSize: 13, color: Colors.white54),
+                    ),
+                    const SizedBox(height: 18),
+
+                    Row(
+                      children: [
+                        Expanded(
+                          child: _buildModeCard(
+                            icon: Icons.videocam_rounded,
+                            title: _t('Video + Audio', 'مکمل ویڈیو'),
+                            subtitle: 'MP4',
+                            selected: selectedMode == 'video',
+                            accentColor: const Color(0xFF6366F1),
+                            onTap: () =>
+                                setModalState(() => selectedMode = 'video'),
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: _buildModeCard(
+                            icon: Icons.music_note_rounded,
+                            title: _t('Audio Only', 'صرف آڈیو'),
+                            subtitle: 'MP3',
+                            selected: selectedMode == 'audio',
+                            accentColor: const Color(0xFF00E5B8),
+                            onTap: () =>
+                                setModalState(() => selectedMode = 'audio'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 20),
+
+                    Text(
+                      selectedMode == 'video'
+                          ? _t('Select Video Quality', 'ویڈیو کوالٹی منتخب کریں')
+                          : _t('Select Audio Quality', 'آڈیو کوالٹی منتخب کریں'),
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: Colors.white70,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+
+                    if (selectedMode == 'video')
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: _videoQualities.map((q) {
+                          final isSelected = selectedVideoQuality == q['id'];
+                          return InkWell(
+                            borderRadius: BorderRadius.circular(14),
+                            onTap: () => setModalState(
+                                () => selectedVideoQuality = q['id']!),
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 160),
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 10),
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? const Color(0xFF6366F1).withAlpha(45)
+                                    : const Color(0xFF1A2333),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: isSelected
+                                      ? const Color(0xFF818CF8)
+                                      : Colors.white10,
+                                  width: isSelected ? 1.5 : 1,
+                                ),
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    q['label']!,
+                                    style: TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w700,
+                                      color: isSelected
+                                          ? Colors.white
+                                          : Colors.white70,
+                                    ),
+                                  ),
+                                  Text(
+                                    q['sub']!,
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color: isSelected
+                                          ? const Color(0xFFA5B4FC)
+                                          : Colors.white38,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      )
+                    else
+                      Row(
+                        children: _audioBitrates.map((b) {
+                          final isSelected = selectedAudioBitrate == b['id'];
+                          return Expanded(
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 4),
+                              child: InkWell(
+                                borderRadius: BorderRadius.circular(14),
+                                onTap: () => setModalState(
+                                    () => selectedAudioBitrate = b['id']!),
+                                child: AnimatedContainer(
+                                  duration: const Duration(milliseconds: 160),
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 12),
+                                  decoration: BoxDecoration(
+                                    color: isSelected
+                                        ? const Color(0xFF00E5B8).withAlpha(35)
+                                        : const Color(0xFF1A2333),
+                                    borderRadius: BorderRadius.circular(14),
+                                    border: Border.all(
+                                      color: isSelected
+                                          ? const Color(0xFF00E5B8)
+                                          : Colors.white10,
+                                      width: isSelected ? 1.5 : 1,
+                                    ),
+                                  ),
+                                  child: Column(
+                                    children: [
+                                      Text(
+                                        b['label']!,
+                                        style: TextStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w700,
+                                          color: isSelected
+                                              ? Colors.white
+                                              : Colors.white70,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        b['sub']!,
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          color: isSelected
+                                              ? const Color(0xFF00E5B8)
+                                              : Colors.white38,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+
+                    const SizedBox(height: 22),
+
+                    SizedBox(
+                      height: 54,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: selectedMode == 'video'
+                              ? const Color(0xFF6366F1)
+                              : const Color(0xFF00C89F),
+                          foregroundColor: selectedMode == 'video'
+                              ? Colors.white
+                              : const Color(0xFF061318),
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
+                        ),
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          _startDownload(
+                            url: url,
+                            mode: selectedMode,
+                            quality: selectedVideoQuality,
+                            audioBitrate: selectedAudioBitrate,
+                          );
+                        },
+                        icon: const Icon(Icons.download_rounded),
+                        label: Text(
+                          selectedMode == 'video'
+                              ? _t(
+                                  'Start Download (${selectedVideoQuality == "2160" ? "4K" : "${selectedVideoQuality}p"})',
+                                  'ڈاؤن لوڈ شروع کریں (${selectedVideoQuality == "2160" ? "4K" : "${selectedVideoQuality}p"})',
+                                )
+                              : _t(
+                                  'Start Audio Download (${selectedAudioBitrate} kbps)',
+                                  'آڈیو ڈاؤن لوڈ شروع کریں (${selectedAudioBitrate} kbps)',
+                                ),
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-              const SizedBox(height: 8),
-            ],
-          ),
+            );
+          },
         );
       },
     );
   }
 
-  Future<void> _startDownload(String url, String mode) async {
+  Widget _buildModeCard({
+    required IconData icon,
+    required String title,
+    required String subtitle,
+    required bool selected,
+    required Color accentColor,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(18),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: selected
+              ? accentColor.withAlpha(32)
+              : const Color(0xFF1A2333),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(
+            color: selected ? accentColor : Colors.white10,
+            width: selected ? 1.6 : 1,
+          ),
+        ),
+        child: Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(9),
+              decoration: BoxDecoration(
+                color: selected
+                    ? accentColor.withAlpha(55)
+                    : Colors.white.withAlpha(12),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(
+                icon,
+                color: selected ? accentColor : Colors.white60,
+                size: 22,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      color: selected ? Colors.white : Colors.white70,
+                    ),
+                  ),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: selected ? accentColor : Colors.white38,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _startDownload({
+    required String url,
+    required String mode,
+    required String quality,
+    required String audioBitrate,
+  }) async {
     setState(() {
       _isDownloading = true;
-      _downloadProgress = 0.0;
-      _etaText = '';
-      _statusTitle = mode == 'audio'
-          ? 'آڈیو (MP3) ڈاؤن لوڈ شروع ہو رہی ہے...'
-          : 'ویڈیو (MP4) ڈاؤن لوڈ شروع ہو رہی ہے...';
-      _statusDetail = 'لنک سے ڈیٹا حاصل کیا جا رہا ہے...';
+      _downloadPhase = 'fetching';
+      _downloadPercent = 0.0;
+      _downloadSpeed = '--';
+      _downloadSize = '--';
+      _downloadEta = '--';
+      _downloadLogLine = '';
+      _errorMessage = '';
     });
 
     try {
       final String savedPath = await _methodChannel.invokeMethod('download', {
         'url': url,
         'mode': mode,
+        'quality': quality,
+        'audioBitrate': audioBitrate,
       });
 
       if (!mounted) return;
       setState(() {
         _isDownloading = false;
-        _downloadProgress = 1.0;
-        _etaText = '';
-        _statusTitle = 'ڈاؤن لوڈ مکمل ہوگئی (100%)';
-        _statusDetail = 'فائل سیو ہوگئی: $savedPath';
+        _downloadPhase = 'done';
+        _downloadPercent = 100.0;
+        _downloadEta = '00:00';
+        _lastSavedPath = savedPath;
       });
 
       await _loadDownloadedFiles(
@@ -495,8 +855,8 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       setState(() {
         _isDownloading = false;
-        _statusTitle = 'ڈاؤن لوڈ ناکام ہوگئی';
-        _statusDetail = e.message ?? 'نامعلوم ایرر';
+        _downloadPhase = 'error';
+        _errorMessage = e.message ?? _t('Download failed', 'ڈاؤن لوڈ ناکام ہوگئی');
       });
     }
   }
@@ -506,17 +866,19 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     setState(() {
       _isDownloading = false;
-      _statusTitle = 'ڈاؤن لوڈ کینسل کر دی گئی';
-      _etaText = '';
+      _downloadPhase = 'idle';
+      _downloadSpeed = '--';
+      _downloadEta = '--';
     });
+    _showSnack(_t('Download cancelled', 'ڈاؤن لوڈ منسوخ کر دی گئی'));
   }
 
   Future<void> _cutAudio() async {
     if (_selectedFilePath == null || _selectedFilePath!.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-            content: Text('پہلے کٹ کرنے کے لیے کوئی فائل منتخب کریں')),
-      );
+      _showSnack(_t(
+        'Please select a file to cut first',
+        'پہلے کٹ کرنے کے لیے کوئی فائل منتخب کریں',
+      ));
       return;
     }
 
@@ -526,7 +888,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
     setState(() {
       _isCutting = true;
-      _cutStatus = 'FFmpeg سے کٹنگ جاری ہے...';
+      _cutStatus = _t('Trimming audio...', 'آڈیو کٹ کی جا رہی ہے...');
+      _cutStatusIsError = false;
     });
 
     try {
@@ -540,7 +903,11 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       setState(() {
         _isCutting = false;
-        _cutStatus = 'کٹنگ مکمل! رنگ ٹون سیو ہوگئی:\n$outputPath';
+        _cutStatus = _t(
+          'Saved ringtone: ${outputPath.split('/').last}',
+          'رنگ ٹون سیو ہوگئی: ${outputPath.split('/').last}',
+        );
+        _cutStatusIsError = false;
       });
 
       await _loadDownloadedFiles(selectPath: outputPath);
@@ -548,28 +915,25 @@ class _HomeScreenState extends State<HomeScreen> {
       if (!mounted) return;
       setState(() {
         _isCutting = false;
-        _cutStatus = 'کٹنگ میں ایرر: ${e.message}';
+        _cutStatus = _t('Cut error: ${e.message}', 'کٹنگ ایرر: ${e.message}');
+        _cutStatusIsError = true;
       });
     }
   }
 
-  Future<void> _updateYtDlp() async {
-    setState(() {
-      _statusTitle = 'yt-dlp اپ ڈیٹ ہو رہا ہے...';
-      _statusDetail = 'انٹرنیٹ سے نیا ورژن چیک کیا جا رہا ہے';
-    });
+  Future<void> _updateEngine() async {
+    if (_isUpdatingEngine || _isDownloading) return;
+    setState(() => _isUpdatingEngine = true);
+    _showSnack(_t('Checking for updates...', 'اپ ڈیٹ چیک کی جا رہی ہے...'));
     try {
       final String msg = await _methodChannel.invokeMethod('updateYtdlp');
       if (!mounted) return;
-      setState(() {
-        _statusTitle = 'اپ ڈیٹ سٹیٹس: $msg';
-      });
+      _showSnack(_t('Update status: $msg', 'اپ ڈیٹ سٹیٹس: $msg'));
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _statusTitle = 'اپ ڈیٹ ناکام ہوگیا';
-        _statusDetail = e.toString();
-      });
+      _showSnack(_t('Update failed: $e', 'اپ ڈیٹ ناکام: $e'));
+    } finally {
+      if (mounted) setState(() => _isUpdatingEngine = false);
     }
   }
 
@@ -594,58 +958,73 @@ class _HomeScreenState extends State<HomeScreen> {
             _seekTo((frac * _durationMs).round());
           },
           child: Container(
-            height: 54,
+            height: 68,
             width: width,
             decoration: BoxDecoration(
-              color: const Color(0xFF0C1117),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: Colors.white12),
+              color: const Color(0xFF0A0F1A),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: Colors.white10),
             ),
-            child: Stack(
-              children: [
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                  children: List.generate(36, (i) {
-                    final h = 12.0 + ((i * 19 + 7) % 26);
-                    return Center(
-                      child: Container(
-                        width: 2.5,
-                        height: h,
-                        decoration: BoxDecoration(
-                          color: Colors.white12,
-                          borderRadius: BorderRadius.circular(2),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(15),
+              child: Stack(
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: List.generate(42, (i) {
+                      final h = 14.0 + ((i * 23 + 11) % 36);
+                      final barFrac = i / 42.0;
+                      final inRange = barFrac >= startFrac && barFrac <= endFrac;
+                      return Center(
+                        child: Container(
+                          width: 2.8,
+                          height: h,
+                          decoration: BoxDecoration(
+                            color: inRange
+                                ? const Color(0xFF00E5B8).withAlpha(200)
+                                : Colors.white.withAlpha(35),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
                         ),
-                      ),
-                    );
-                  }),
-                ),
-                Positioned(
-                  left: startFrac * width,
-                  width: ((endFrac - startFrac) * width).clamp(2.0, width),
-                  top: 0,
-                  bottom: 0,
-                  child: Container(
-                    decoration: BoxDecoration(
-                      color: Colors.amberAccent.withAlpha(70),
-                      border: const Border.symmetric(
-                        vertical: BorderSide(
-                          color: Colors.amberAccent,
-                          width: 2.5,
+                      );
+                    }),
+                  ),
+                  Positioned(
+                    left: startFrac * width,
+                    width: ((endFrac - startFrac) * width).clamp(3.0, width),
+                    top: 0,
+                    bottom: 0,
+                    child: Container(
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF00E5B8).withAlpha(32),
+                        border: const Border.symmetric(
+                          vertical: BorderSide(
+                            color: Color(0xFF00E5B8),
+                            width: 2.5,
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-                Positioned(
-                  left: (posFrac * width - 1.5).clamp(0.0, width - 3.0),
-                  top: 0,
-                  bottom: 0,
-                  child: Container(
-                    width: 3,
-                    color: Colors.tealAccent,
+                  Positioned(
+                    left: (posFrac * width - 1.5).clamp(0.0, width - 3.0),
+                    top: 0,
+                    bottom: 0,
+                    child: Container(
+                      width: 3,
+                      decoration: BoxDecoration(
+                        color: Colors.white,
+                        boxShadow: [
+                          BoxShadow(
+                            color: const Color(0xFF00E5B8).withAlpha(180),
+                            blurRadius: 8,
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
@@ -653,484 +1032,1108 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final int selectedLenMs = (_endMs - _startMs).clamp(0, _durationMs);
-
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Favorite Downloader'),
-        centerTitle: true,
-        backgroundColor: const Color(0xFF161D26),
-        actions: [
-          IconButton(
-            tooltip: 'Storage Permission',
-            icon: Icon(
-              _hasStoragePermission ? Icons.folder_open : Icons.folder_off,
-              color: _hasStoragePermission ? Colors.tealAccent : Colors.amber,
+  Widget _buildStatChip({
+    required IconData icon,
+    required String label,
+    required String value,
+    required Color color,
+  }) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFF0C121E),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white.withAlpha(14)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(icon, size: 13, color: color),
+                const SizedBox(width: 4),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 10.5, color: Colors.white54),
+                  ),
+                ),
+              ],
             ),
-            onPressed: _requestStoragePermission,
-          ),
-          IconButton(
-            tooltip: 'Update yt-dlp',
-            icon: const Icon(Icons.system_update_alt),
-            onPressed: _isDownloading ? null : _updateYtDlp,
-          ),
-        ],
+            const SizedBox(height: 4),
+            Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ],
+        ),
       ),
-      body: SafeArea(
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(16),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+    );
+  }
+
+  Widget _buildDownloadTab() {
+    final double remainingPct = (100.0 - _downloadPercent).clamp(0.0, 100.0);
+
+    String statusHeading;
+    Color statusAccent;
+    switch (_downloadPhase) {
+      case 'fetching':
+        statusHeading = _t('Connecting to media...', 'میڈیا سے کنیکٹ ہو رہا ہے...');
+        statusAccent = const Color(0xFF818CF8);
+        break;
+      case 'downloading':
+        statusHeading = _t('Downloading', 'ڈاؤن لوڈ ہو رہا ہے');
+        statusAccent = const Color(0xFF00E5B8);
+        break;
+      case 'processing':
+        statusHeading = _t('Merging & Finalizing...', 'فائل تیار کی جا رہی ہے...');
+        statusAccent = const Color(0xFFF59E0B);
+        break;
+      case 'done':
+        statusHeading = _t('Download Complete', 'ڈاؤن لوڈ مکمل ہوگئی');
+        statusAccent = const Color(0xFF10B981);
+        break;
+      case 'error':
+        statusHeading = _t('Download Failed', 'ڈاؤن لوڈ ناکام ہوگئی');
+        statusAccent = const Color(0xFFFF5A79);
+        break;
+      default:
+        statusHeading = _engineReady
+            ? _t('Ready to Download', 'ڈاؤن لوڈ کے لیے تیار')
+            : _t('Starting...', 'شروع ہو رہا ہے...');
+        statusAccent = const Color(0xFF00E5B8);
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 24),
+      children: [
+        // Sleek Hero Welcome Card (clean, NO engine credits)
+        Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF12263A), Color(0xFF1A1B3A)],
+            ),
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(color: Colors.white.withAlpha(20)),
+            boxShadow: [
+              BoxShadow(
+                color: const Color(0xFF00E5B8).withAlpha(18),
+                blurRadius: 24,
+                offset: const Offset(0, 10),
+              ),
+            ],
+          ),
+          child: Row(
             children: [
-              // Welcome Banner
               Container(
-                padding: const EdgeInsets.all(18),
+                width: 52,
+                height: 52,
                 decoration: BoxDecoration(
                   gradient: const LinearGradient(
-                    colors: [Color(0xFF00695C), Color(0xFF1565C0)],
+                    colors: [Color(0xFF00E5B8), Color(0xFF6366F1)],
                   ),
                   borderRadius: BorderRadius.circular(16),
                 ),
-                child: const Column(
+                child: const Icon(
+                  Icons.arrow_downward_rounded,
+                  color: Color(0xFF07131B),
+                  size: 28,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Icon(Icons.download_for_offline,
-                        size: 42, color: Colors.white),
-                    SizedBox(height: 8),
                     Text(
-                      'Welcome to Favorite Downloader',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
+                      _t(
+                        'Welcome to Favorite Downloader',
+                        'ویلکم ٹو فیورٹ ڈاؤن لوڈر',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 18,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.3,
                         color: Colors.white,
                       ),
                     ),
-                    SizedBox(height: 4),
+                    const SizedBox(height: 4),
                     Text(
-                      'Powered by Python (yt-dlp) & FFmpeg',
-                      style: TextStyle(color: Colors.white70, fontSize: 12),
+                      _t(
+                        'Paste any link to save HD video or MP3 audio',
+                        'کوئی بھی لنک پیسٹ کر کے HD ویڈیو یا MP3 آڈیو سیو کریں',
+                      ),
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: Colors.white60,
+                      ),
                     ),
                   ],
                 ),
               ),
-              if (!_hasStoragePermission) ...[
-                const SizedBox(height: 12),
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: Colors.amber.withAlpha(30),
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: Colors.amberAccent.withAlpha(120)),
+            ],
+          ),
+        ),
+
+        if (!_hasStoragePermission) ...[
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(
+              color: const Color(0xFFF59E0B).withAlpha(22),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFFF59E0B).withAlpha(90)),
+            ),
+            child: Row(
+              children: [
+                const Icon(Icons.folder_special_rounded,
+                    color: Color(0xFFFBBF24), size: 22),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    _t(
+                      'Allow storage access to save directly in Downloads',
+                      'فائلیں سیدھا Downloads فولڈر میں سیو کرنے کے لیے پرمیشن آن کریں',
+                    ),
+                    style: const TextStyle(
+                        fontSize: 12, color: Color(0xFFFDE68A)),
                   ),
-                  child: Row(
-                    children: [
-                      const Expanded(
-                        child: Text(
-                          'فائلیں سیدھا Download/FavoriteDownloader فولڈر میں سیو کرنے کے لیے اسٹوریج پرمیشن آن کریں۔',
-                          style: TextStyle(fontSize: 12, color: Colors.amberAccent),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      ElevatedButton(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.amber.shade700,
-                          foregroundColor: Colors.black,
-                        ),
-                        onPressed: _requestStoragePermission,
-                        child: const Text('Allow'),
-                      ),
-                    ],
+                ),
+                const SizedBox(width: 8),
+                TextButton(
+                  style: TextButton.styleFrom(
+                    backgroundColor: const Color(0xFFF59E0B),
+                    foregroundColor: Colors.black,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(10)),
+                  ),
+                  onPressed: _requestStoragePermission,
+                  child: Text(
+                    _t('Allow', 'اجازت دیں'),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
                   ),
                 ),
               ],
-              const SizedBox(height: 18),
+            ),
+          ),
+        ],
 
-              // URL Input Bar
+        const SizedBox(height: 18),
+
+        // Modern URL Input Card
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: const Color(0xFF111827),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: Colors.white.withAlpha(16)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
               TextField(
                 controller: _urlController,
+                style: const TextStyle(fontSize: 14.5),
                 decoration: InputDecoration(
-                  labelText: 'ویڈیو یا گانے کا لنک (URL) یہاں پیسٹ کریں',
-                  hintText: 'https://...',
+                  hintText: _t('Paste video or song URL here...',
+                      'ویڈیو یا گانے کا لنک یہاں پیسٹ کریں...'),
+                  hintStyle: const TextStyle(color: Colors.white38),
+                  prefixIcon: const Icon(Icons.link_rounded,
+                      color: Color(0xFF00E5B8)),
                   filled: true,
-                  fillColor: const Color(0xFF1A222C),
+                  fillColor: const Color(0xFF0A0F1A),
+                  contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 14, vertical: 16),
                   border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide.none,
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide: BorderSide(color: Colors.white.withAlpha(16)),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(16),
+                    borderSide:
+                        const BorderSide(color: Color(0xFF00E5B8), width: 1.5),
                   ),
                   suffixIcon: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       IconButton(
-                        tooltip: 'Paste',
-                        icon: const Icon(Icons.paste),
+                        tooltip: _t('Paste', 'پیسٹ'),
+                        icon: const Icon(Icons.content_paste_rounded,
+                            size: 20, color: Colors.white70),
                         onPressed: _pasteUrl,
                       ),
-                      IconButton(
-                        tooltip: 'Clear',
-                        icon: const Icon(Icons.clear),
-                        onPressed: () => _urlController.clear(),
-                      ),
+                      if (_urlController.text.isNotEmpty)
+                        IconButton(
+                          tooltip: _t('Clear', 'صاف کریں'),
+                          icon: const Icon(Icons.close_rounded,
+                              size: 20, color: Colors.white54),
+                          onPressed: () =>
+                              setState(() => _urlController.clear()),
+                        ),
                     ],
                   ),
                 ),
+                onChanged: (_) => setState(() {}),
               ),
-              const SizedBox(height: 12),
-
-              // Download / Cancel Button
+              const SizedBox(height: 14),
               Row(
                 children: [
                   Expanded(
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.tealAccent.shade700,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 15),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                    child: SizedBox(
+                      height: 52,
+                      child: ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF00E5B8),
+                          foregroundColor: const Color(0xFF061318),
+                          disabledBackgroundColor:
+                              const Color(0xFF00E5B8).withAlpha(60),
+                          elevation: 0,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                          ),
                         ),
-                      ),
-                      onPressed: _isDownloading ? null : _showFormatPicker,
-                      icon: const Icon(Icons.download),
-                      label: const Text(
-                        'ڈاؤن لوڈ کریں (Download)',
-                        style: TextStyle(
-                            fontSize: 16, fontWeight: FontWeight.bold),
+                        onPressed:
+                            _isDownloading ? null : _showDownloadOptionsSheet,
+                        icon: const Icon(Icons.download_rounded, size: 22),
+                        label: Text(
+                          _t('Download', 'ڈاؤن لوڈ کریں'),
+                          style: const TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
                       ),
                     ),
                   ),
                   if (_isDownloading) ...[
                     const SizedBox(width: 10),
-                    ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.redAccent,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(
-                            vertical: 15, horizontal: 16),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(12),
+                    SizedBox(
+                      height: 52,
+                      width: 54,
+                      child: ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor:
+                              const Color(0xFFFF5A79).withAlpha(36),
+                          foregroundColor: const Color(0xFFFF5A79),
+                          elevation: 0,
+                          padding: EdgeInsets.zero,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(16),
+                            side: const BorderSide(
+                                color: Color(0xFFFF5A79), width: 1.2),
+                          ),
                         ),
+                        onPressed: _cancelDownload,
+                        child: const Icon(Icons.stop_rounded, size: 26),
                       ),
-                      onPressed: _cancelDownload,
-                      child: const Icon(Icons.stop),
                     ),
                   ],
                 ],
               ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 18),
+
+        // Live Real-Time Download Status Card
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: const Color(0xFF111827),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(
+              color: _isDownloading
+                  ? statusAccent.withAlpha(110)
+                  : Colors.white.withAlpha(16),
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 9,
+                        height: 9,
+                        decoration: BoxDecoration(
+                          color: statusAccent,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: statusAccent.withAlpha(160),
+                              blurRadius: 8,
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        statusHeading,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.w700,
+                          color: statusAccent,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Text(
+                    '${_downloadPercent.toStringAsFixed(1)}%',
+                    style: const TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: -0.5,
+                      color: Colors.white,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: LinearProgressIndicator(
+                  value: (_isDownloading &&
+                          _downloadPhase == 'fetching' &&
+                          _downloadPercent == 0.0)
+                      ? null
+                      : (_downloadPercent / 100.0).clamp(0.0, 1.0),
+                  minHeight: 10,
+                  backgroundColor: Colors.white.withAlpha(18),
+                  valueColor: AlwaysStoppedAnimation<Color>(statusAccent),
+                ),
+              ),
+              const SizedBox(height: 8),
+
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Text(
+                    _t(
+                      'Done: ${_downloadPercent.toStringAsFixed(1)}%',
+                      'مکمل: ${_downloadPercent.toStringAsFixed(1)}%',
+                    ),
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white60),
+                  ),
+                  Text(
+                    _t(
+                      'Remaining: ${remainingPct.toStringAsFixed(1)}%',
+                      'باقی: ${remainingPct.toStringAsFixed(1)}%',
+                    ),
+                    style: const TextStyle(fontSize: 11.5, color: Colors.white60),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+
+              Row(
+                children: [
+                  _buildStatChip(
+                    icon: Icons.speed_rounded,
+                    label: _t('Speed', 'اسپیڈ'),
+                    value: _downloadSpeed,
+                    color: const Color(0xFF00E5B8),
+                  ),
+                  const SizedBox(width: 8),
+                  _buildStatChip(
+                    icon: Icons.data_usage_rounded,
+                    label: _t('Size', 'سائز'),
+                    value: _downloadSize,
+                    color: const Color(0xFF818CF8),
+                  ),
+                  const SizedBox(width: 8),
+                  _buildStatChip(
+                    icon: Icons.timer_outlined,
+                    label: _t('ETA', 'باقی وقت'),
+                    value: _downloadEta,
+                    color: const Color(0xFFFBBF24),
+                  ),
+                ],
+              ),
+
+              if (_downloadPhase == 'done' && _lastSavedPath.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF10B981).withAlpha(22),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.check_circle_rounded,
+                          color: Color(0xFF10B981), size: 18),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _lastSavedPath.split('/').last,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.white),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: () => setState(() => _currentTab = 1),
+                        child: Text(
+                          _t('Cut →', 'کٹ کریں ←'),
+                          style: const TextStyle(
+                            color: Color(0xFF00E5B8),
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+
+              if (_downloadPhase == 'error' && _errorMessage.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFFF5A79).withAlpha(22),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: SelectableText(
+                    _errorMessage,
+                    style: const TextStyle(
+                        fontSize: 11.5, color: Color(0xFFFFA3B5)),
+                  ),
+                ),
+              ],
+
+              if (_isDownloading && _downloadLogLine.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _downloadLogLine,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 10.5, color: Colors.white38),
+                ),
+              ],
+            ],
+          ),
+        ),
+
+        if (_downloadedFiles.isNotEmpty) ...[
+          const SizedBox(height: 20),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text(
+                _t('Recent Downloads', 'حالیہ ڈاؤن لوڈز'),
+                style: const TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w700,
+                  color: Colors.white,
+                ),
+              ),
+              TextButton.icon(
+                onPressed: () => _loadDownloadedFiles(),
+                icon: const Icon(Icons.refresh_rounded, size: 16),
+                label: Text(_t('Refresh', 'ریفریش')),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ..._downloadedFiles.take(4).map((file) {
+            final name = file['name'] ?? '';
+            final isMp3 = name.toLowerCase().endsWith('.mp3');
+            return Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              decoration: BoxDecoration(
+                color: const Color(0xFF111827),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.white.withAlpha(12)),
+              ),
+              child: ListTile(
+                contentPadding:
+                    const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+                leading: Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: isMp3
+                        ? const Color(0xFF00E5B8).withAlpha(28)
+                        : const Color(0xFF6366F1).withAlpha(32),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Icon(
+                    isMp3 ? Icons.music_note_rounded : Icons.movie_rounded,
+                    color: isMp3
+                        ? const Color(0xFF00E5B8)
+                        : const Color(0xFF818CF8),
+                  ),
+                ),
+                title: Text(
+                  name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      fontSize: 13.5, fontWeight: FontWeight.w600),
+                ),
+                subtitle: Text(
+                  file['size'] ?? '',
+                  style: const TextStyle(fontSize: 11, color: Colors.white45),
+                ),
+                trailing: IconButton(
+                  tooltip: _t('Open in Cutter', 'کٹر میں کھولیں'),
+                  icon: const Icon(Icons.content_cut_rounded,
+                      color: Color(0xFF00E5B8), size: 20),
+                  onPressed: () {
+                    final path = file['path'];
+                    if (path != null) {
+                      setState(() {
+                        _selectedFilePath = path;
+                        _currentTab = 1;
+                      });
+                      _loadAudioForCutter(path);
+                    }
+                  },
+                ),
+              ),
+            );
+          }),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildCutterTab() {
+    final int selectedLenMs = (_endMs - _startMs).clamp(0, _durationMs);
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(18, 6, 18, 24),
+      children: [
+        Container(
+          padding: const EdgeInsets.all(18),
+          decoration: BoxDecoration(
+            color: const Color(0xFF111827),
+            borderRadius: BorderRadius.circular(22),
+            border: Border.all(color: Colors.white.withAlpha(16)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(9),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF00E5B8).withAlpha(28),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: const Icon(Icons.content_cut_rounded,
+                            color: Color(0xFF00E5B8), size: 20),
+                      ),
+                      const SizedBox(width: 10),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _t('Ringtone & Audio Cutter', 'آڈیو / رنگ ٹون کٹر'),
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                          Text(
+                            _t('Trim any downloaded song or video',
+                                'کسی بھی ڈاؤن لوڈ شدہ گانے یا ویڈیو کو کٹ کریں'),
+                            style: const TextStyle(
+                                fontSize: 11.5, color: Colors.white54),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  IconButton(
+                    tooltip: _t('Refresh files', 'فائلیں ریفریش کریں'),
+                    icon: const Icon(Icons.refresh_rounded,
+                        color: Colors.white70),
+                    onPressed: () => _loadDownloadedFiles(),
+                  ),
+                ],
+              ),
               const SizedBox(height: 16),
 
-              // Live Download Status Box
-              Container(
-                padding: const EdgeInsets.all(14),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1A222C),
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: Colors.white12),
+              DropdownButtonFormField<String>(
+                isExpanded: true,
+                value: _selectedFilePath,
+                dropdownColor: const Color(0xFF161F30),
+                decoration: InputDecoration(
+                  labelText: _t('Select Downloaded File', 'ڈاؤن لوڈ فائل منتخب کریں'),
+                  filled: true,
+                  fillColor: const Color(0xFF0A0F1A),
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: BorderSide.none,
+                  ),
                 ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Text(
-                          'ڈاؤن لوڈ سٹیٹس (Status)',
-                          style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              color: Colors.tealAccent),
+                items: _downloadedFiles.map((file) {
+                  return DropdownMenuItem<String>(
+                    value: file['path'],
+                    child: Text(
+                      file['name'] ?? '',
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13.5),
+                    ),
+                  );
+                }).toList(),
+                onChanged: (val) {
+                  setState(() => _selectedFilePath = val);
+                  if (val != null) _loadAudioForCutter(val);
+                },
+              ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 16),
+
+        if (_downloadedFiles.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(28),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111827),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: Colors.white.withAlpha(14)),
+            ),
+            child: Column(
+              children: [
+                const Icon(Icons.library_music_outlined,
+                    size: 46, color: Colors.white24),
+                const SizedBox(height: 12),
+                Text(
+                  _t('No downloaded files yet', 'ابھی کوئی فائل ڈاؤن لوڈ نہیں ہوئی'),
+                  style: const TextStyle(
+                      fontSize: 15, fontWeight: FontWeight.w600),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  _t(
+                    'Download a song or video first, then trim it here.',
+                    'پہلے کوئی گانا یا ویڈیو ڈاؤن لوڈ کریں، پھر یہاں سے رنگ ٹون بنائیں۔',
+                  ),
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 12.5, color: Colors.white54),
+                ),
+              ],
+            ),
+          )
+        else ...[
+          Container(
+            padding: const EdgeInsets.all(18),
+            decoration: BoxDecoration(
+              color: const Color(0xFF111827),
+              borderRadius: BorderRadius.circular(22),
+              border: Border.all(color: Colors.white.withAlpha(16)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (_isLoadingAudio)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 20),
+                    child: Center(child: CircularProgressIndicator()),
+                  )
+                else if (_audioLoaded && _durationMs > 0) ...[
+                  _buildVisualTimeline(),
+                  const SizedBox(height: 10),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        _formatMs(_positionMs),
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF00E5B8),
                         ),
-                        if (_etaText.isNotEmpty)
-                          Text(
-                            _etaText,
-                            style: const TextStyle(
-                                color: Colors.amberAccent, fontSize: 12),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 10, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF6366F1).withAlpha(38),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          _t(
+                            'Clip: ${_formatMs(selectedLenMs)}',
+                            'کلپ: ${_formatMs(selectedLenMs)}',
                           ),
-                      ],
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFA5B4FC),
+                          ),
+                        ),
+                      ),
+                      Text(
+                        _formatMs(_durationMs),
+                        style: const TextStyle(
+                            fontSize: 12.5, color: Colors.white60),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  SliderTheme(
+                    data: SliderTheme.of(context).copyWith(
+                      activeTrackColor: const Color(0xFF00E5B8),
+                      inactiveTrackColor: Colors.white12,
+                      thumbColor: const Color(0xFF00E5B8),
+                      overlayColor: const Color(0xFF00E5B8).withAlpha(40),
                     ),
-                    const SizedBox(height: 8),
-                    Text(
-                      _statusTitle,
-                      style: const TextStyle(
-                          fontSize: 14, fontWeight: FontWeight.w600),
+                    child: RangeSlider(
+                      values: RangeValues(
+                        _startMs.toDouble().clamp(0, _durationMs.toDouble()),
+                        _endMs
+                            .toDouble()
+                            .clamp(_startMs.toDouble(), _durationMs.toDouble()),
+                      ),
+                      min: 0,
+                      max: _durationMs.toDouble(),
+                      labels: RangeLabels(
+                        _formatMs(_startMs),
+                        _formatMs(_endMs),
+                      ),
+                      onChanged: (RangeValues values) {
+                        final int s = values.start.round();
+                        final int e = values.end.round();
+                        if (e - s < 1000) return;
+                        setState(() {
+                          _startMs = s;
+                          _endMs = e;
+                          _startController.text = _formatMs(s);
+                          _endController.text = _formatMs(e);
+                        });
+                      },
                     ),
-                    const SizedBox(height: 10),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: LinearProgressIndicator(
-                        value: _isDownloading && _downloadProgress == 0
-                            ? null
-                            : _downloadProgress,
-                        minHeight: 10,
-                        backgroundColor: Colors.white12,
-                        valueColor: const AlwaysStoppedAnimation<Color>(
-                            Colors.tealAccent),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: SizedBox(
+                          height: 46,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: _isPlaying && !_isPreviewingCut
+                                  ? const Color(0xFFF59E0B)
+                                  : const Color(0xFF1F2937),
+                              foregroundColor: _isPlaying && !_isPreviewingCut
+                                  ? Colors.black
+                                  : Colors.white,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            onPressed: _togglePlayPause,
+                            icon: Icon(_isPlaying
+                                ? Icons.pause_rounded
+                                : Icons.play_arrow_rounded),
+                            label: Text(_isPlaying
+                                ? _t('Pause', 'پاز')
+                                : _t('Play', 'پلے')),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 2,
+                        child: SizedBox(
+                          height: 46,
+                          child: ElevatedButton.icon(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: const Color(0xFF6366F1),
+                              foregroundColor: Colors.white,
+                              elevation: 0,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(14),
+                              ),
+                            ),
+                            onPressed: _previewSelectedRange,
+                            icon: const Icon(Icons.headphones_rounded, size: 19),
+                            label: Text(
+                              _t('Preview Cut', 'کٹ حصہ سنیں'),
+                              style:
+                                  const TextStyle(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        height: 46,
+                        width: 46,
+                        child: IconButton(
+                          style: IconButton.styleFrom(
+                            backgroundColor: const Color(0xFF1F2937),
+                            foregroundColor: Colors.white70,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                          ),
+                          tooltip: _t('Stop', 'اسٹاپ'),
+                          onPressed: _stopPlayback,
+                          icon: const Icon(Icons.stop_rounded),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                ],
+
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _startController,
+                        onChanged: _onStartFieldChanged,
+                        decoration: InputDecoration(
+                          labelText: _t('Start (MM:SS)', 'شروع (MM:SS)'),
+                          filled: true,
+                          fillColor: const Color(0xFF0A0F1A),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 8),
-                    SelectableText(
-                      _statusDetail,
-                      style:
-                          const TextStyle(fontSize: 11, color: Colors.white60),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        controller: _endController,
+                        onChanged: _onEndFieldChanged,
+                        decoration: InputDecoration(
+                          labelText: _t('End (MM:SS)', 'اختتام (MM:SS)'),
+                          filled: true,
+                          fillColor: const Color(0xFF0A0F1A),
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide.none,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+
+                TextField(
+                  controller: _cutNameController,
+                  decoration: InputDecoration(
+                    labelText:
+                        _t('Output File Name (MP3)', 'نئی فائل کا نام (MP3)'),
+                    prefixIcon: const Icon(Icons.drive_file_rename_outline,
+                        color: Colors.white54),
+                    filled: true,
+                    fillColor: const Color(0xFF0A0F1A),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(14),
+                      borderSide: BorderSide.none,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 16),
+
+                SizedBox(
+                  height: 52,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF00E5B8),
+                      foregroundColor: const Color(0xFF061318),
+                      elevation: 0,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                    ),
+                    onPressed: _isCutting ? null : _cutAudio,
+                    icon: const Icon(Icons.content_cut_rounded),
+                    label: Text(
+                      _isCutting
+                          ? _t('Saving Ringtone...', 'سیو ہو رہا ہے...')
+                          : _t('Cut & Save MP3', 'کٹ کریں اور MP3 سیو کریں'),
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ),
+
+                if (_cutStatus.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: (_cutStatusIsError
+                              ? const Color(0xFFFF5A79)
+                              : const Color(0xFF10B981))
+                          .withAlpha(24),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: SelectableText(
+                      _cutStatus,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: _cutStatusIsError
+                            ? const Color(0xFFFFA3B5)
+                            : const Color(0xFF6EE7B7),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: _isUr ? TextDirection.rtl : TextDirection.ltr,
+      child: Scaffold(
+        body: SafeArea(
+          child: Column(
+            children: [
+              // Clean Modern Top Header Bar
+              Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        'Favorite Downloader',
+                        style: TextStyle(
+                          fontSize: 20,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.4,
+                        ),
+                      ),
+                    ),
+                    // Language Switcher Pill (EN / اردو)
+                    InkWell(
+                      borderRadius: BorderRadius.circular(20),
+                      onTap: _toggleLanguage,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 7),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF151E2E),
+                          borderRadius: BorderRadius.circular(20),
+                          border: Border.all(
+                            color: const Color(0xFF00E5B8).withAlpha(90),
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const Icon(Icons.translate_rounded,
+                                size: 15, color: Color(0xFF00E5B8)),
+                            const SizedBox(width: 6),
+                            Text(
+                              _isUr ? 'EN' : 'اردو',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    IconButton(
+                      tooltip: _t('Update Downloader', 'ڈاؤن لوڈر اپ ڈیٹ کریں'),
+                      style: IconButton.styleFrom(
+                        backgroundColor: const Color(0xFF151E2E),
+                      ),
+                      icon: _isUpdatingEngine
+                          ? const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.system_update_alt_rounded,
+                              size: 19, color: Colors.white70),
+                      onPressed: _isDownloading ? null : _updateEngine,
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 20),
 
-              // FFmpeg Audio / Ringtone Cutter with Timeline & Playback
-              Container(
-                padding: const EdgeInsets.all(16),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1A222C),
-                  borderRadius: BorderRadius.circular(14),
-                  border:
-                      Border.all(color: Colors.indigoAccent.withAlpha(110)),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
+              Expanded(
+                child: IndexedStack(
+                  index: _currentTab,
                   children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        const Row(
-                          children: [
-                            Icon(Icons.content_cut, color: Colors.amberAccent),
-                            SizedBox(width: 8),
-                            Text(
-                              'آڈیو / رنگ ٹون کٹر (FFmpeg)',
-                              style: TextStyle(
-                                  fontSize: 16, fontWeight: FontWeight.bold),
-                            ),
-                          ],
-                        ),
-                        IconButton(
-                          tooltip: 'Refresh files',
-                          icon: const Icon(Icons.refresh, size: 20),
-                          onPressed: () => _loadDownloadedFiles(),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                    const Text(
-                      'فائل منتخب کریں، ٹائم لائن پر سنیں اور سلائیڈر سے رنگ ٹون کا حصہ سیٹ کریں:',
-                      style: TextStyle(fontSize: 12, color: Colors.white70),
-                    ),
-                    const SizedBox(height: 12),
-
-                    DropdownButtonFormField<String>(
-                      isExpanded: true,
-                      value: _selectedFilePath,
-                      decoration: InputDecoration(
-                        labelText: 'ڈاؤن لوڈ کی گئی فائل منتخب کریں',
-                        filled: true,
-                        fillColor: const Color(0xFF10161D),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      items: _downloadedFiles.map((file) {
-                        return DropdownMenuItem<String>(
-                          value: file['path'],
-                          child: Text(
-                            file['name'] ?? '',
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        );
-                      }).toList(),
-                      onChanged: (val) {
-                        setState(() => _selectedFilePath = val);
-                        if (val != null) {
-                          _loadAudioForCutter(val);
-                        }
-                      },
-                    ),
-                    const SizedBox(height: 14),
-
-                    if (_isLoadingAudio)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 12),
-                        child: Center(child: CircularProgressIndicator()),
-                      ),
-
-                    if (_audioLoaded && _durationMs > 0) ...[
-                      _buildVisualTimeline(),
-                      const SizedBox(height: 6),
-
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(
-                            'چل رہا ہے: ${_formatMs(_positionMs)}',
-                            style: const TextStyle(
-                                fontSize: 12, color: Colors.tealAccent),
-                          ),
-                          Text(
-                            'کلپ لمبائی: ${_formatMs(selectedLenMs)}',
-                            style: const TextStyle(
-                                fontSize: 12, color: Colors.amberAccent),
-                          ),
-                          Text(
-                            'کل: ${_formatMs(_durationMs)}',
-                            style: const TextStyle(
-                                fontSize: 12, color: Colors.white70),
-                          ),
-                        ],
-                      ),
-
-                      RangeSlider(
-                        values: RangeValues(
-                          _startMs.toDouble().clamp(0, _durationMs.toDouble()),
-                          _endMs.toDouble().clamp(
-                              _startMs.toDouble(), _durationMs.toDouble()),
-                        ),
-                        min: 0,
-                        max: _durationMs.toDouble(),
-                        activeColor: Colors.amberAccent,
-                        inactiveColor: Colors.white24,
-                        labels: RangeLabels(
-                          _formatMs(_startMs),
-                          _formatMs(_endMs),
-                        ),
-                        onChanged: (RangeValues values) {
-                          final int s = values.start.round();
-                          final int e = values.end.round();
-                          if (e - s < 1000) return;
-                          setState(() {
-                            _startMs = s;
-                            _endMs = e;
-                            _startController.text = _formatMs(s);
-                            _endController.text = _formatMs(e);
-                          });
-                        },
-                      ),
-
-                      Row(
-                        children: [
-                          Expanded(
-                            child: ElevatedButton.icon(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: _isPlaying && !_isPreviewingCut
-                                    ? Colors.orange.shade800
-                                    : Colors.teal.shade700,
-                                foregroundColor: Colors.white,
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 11),
-                              ),
-                              onPressed: _togglePlayPause,
-                              icon: Icon(_isPlaying
-                                  ? Icons.pause_circle
-                                  : Icons.play_circle),
-                              label: Text(_isPlaying ? 'پاز' : 'پلے'),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            flex: 2,
-                            child: ElevatedButton.icon(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.indigo.shade600,
-                                foregroundColor: Colors.white,
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 11),
-                              ),
-                              onPressed: _previewSelectedRange,
-                              icon: const Icon(Icons.hearing),
-                              label: const Text('صرف کٹ حصہ سنیں'),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          IconButton.filled(
-                            style: IconButton.styleFrom(
-                              backgroundColor: Colors.white12,
-                              foregroundColor: Colors.white,
-                            ),
-                            tooltip: 'Stop',
-                            onPressed: _stopPlayback,
-                            icon: const Icon(Icons.stop),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 14),
-                    ],
-
-                    Row(
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            controller: _startController,
-                            onChanged: _onStartFieldChanged,
-                            decoration: InputDecoration(
-                              labelText: 'شروع (MM:SS)',
-                              hintText: '00:15',
-                              filled: true,
-                              fillColor: const Color(0xFF10161D),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: TextField(
-                            controller: _endController,
-                            onChanged: _onEndFieldChanged,
-                            decoration: InputDecoration(
-                              labelText: 'اختتام (MM:SS)',
-                              hintText: '00:45',
-                              filled: true,
-                              fillColor: const Color(0xFF10161D),
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(10),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 12),
-
-                    TextField(
-                      controller: _cutNameController,
-                      decoration: InputDecoration(
-                        labelText: 'نئی فائل کا نام (بغیر .mp3 کے)',
-                        filled: true,
-                        fillColor: const Color(0xFF10161D),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 14),
-
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.amber.shade800,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      onPressed: _isCutting ? null : _cutAudio,
-                      icon: const Icon(Icons.cut),
-                      label: Text(
-                        _isCutting
-                            ? 'کٹنگ ہو رہی ہے...'
-                            : 'کٹ کریں اور MP3 سیو کریں',
-                        style: const TextStyle(fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                    if (_cutStatus.isNotEmpty) ...[
-                      const SizedBox(height: 10),
-                      SelectableText(
-                        _cutStatus,
-                        style: const TextStyle(
-                            fontSize: 12, color: Colors.greenAccent),
-                      ),
-                    ],
+                    _buildDownloadTab(),
+                    _buildCutterTab(),
                   ],
                 ),
+              ),
+            ],
+          ),
+        ),
+
+        bottomNavigationBar: Container(
+          decoration: BoxDecoration(
+            color: const Color(0xFF0E1420),
+            border: Border(
+              top: BorderSide(color: Colors.white.withAlpha(14)),
+            ),
+          ),
+          child: NavigationBar(
+            height: 68,
+            backgroundColor: Colors.transparent,
+            indicatorColor: const Color(0xFF00E5B8).withAlpha(35),
+            selectedIndex: _currentTab,
+            onDestinationSelected: (idx) => setState(() => _currentTab = idx),
+            destinations: [
+              NavigationDestination(
+                icon: const Icon(Icons.download_outlined),
+                selectedIcon: const Icon(Icons.download_rounded,
+                    color: Color(0xFF00E5B8)),
+                label: _t('Downloader', 'ڈاؤن لوڈر'),
+              ),
+              NavigationDestination(
+                icon: const Icon(Icons.content_cut_outlined),
+                selectedIcon: const Icon(Icons.content_cut_rounded,
+                    color: Color(0xFF00E5B8)),
+                label: _t('Ringtone Cutter', 'رنگ ٹون کٹر'),
               ),
             ],
           ),
