@@ -1,1 +1,98 @@
+name: Build Favorite Downloader APK
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Generate Android scaffold and inject custom files
+        run: |
+          cp pubspec.yaml /tmp/pubspec.yaml
+          cp lib/main.dart /tmp/main.dart
+          flutter create --platforms=android --org com.favorite --project-name favorite_downloader .
+          cp /tmp/pubspec.yaml pubspec.yaml
+          cp /tmp/main.dart lib/main.dart
+          mkdir -p android/app/src/main/kotlin/com/favorite/favorite_downloader
+          cp custom_android/MainActivity.kt android/app/src/main/kotlin/com/favorite/favorite_downloader/MainActivity.kt
+          cp custom_android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
+
+      - name: Patch Gradle for Python (yt-dlp) and FFmpeg
+        run: |
+          python3 - << 'EOF'
+          import os
+          import re
+
+          kts_path = "android/app/build.gradle.kts"
+          groovy_path = "android/app/build.gradle"
+
+          if os.path.exists(kts_path):
+              with open(kts_path, "r") as f:
+                  text = f.read()
+
+              text = re.sub(r'minSdk\s*=\s*[^\n]+', 'minSdk = 24', text)
+              text = text.replace(
+                  "android {",
+                  "android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }",
+                  1
+              )
+              deps = (
+                  "\ndependencies {\n"
+                  "    implementation(\"io.github.junkfood02.youtubedl-android:library:0.18.1\")\n"
+                  "    implementation(\"io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1\")\n"
+                  "}\n"
+              )
+              text = text + deps
+              with open(kts_path, "w") as f:
+                  f.write(text)
+
+          elif os.path.exists(groovy_path):
+              with open(groovy_path, "r") as f:
+                  text = f.read()
+
+              text = re.sub(r'minSdk(Version)?\s*=?\s*[^\n]+', 'minSdkVersion 24', text)
+              text = text.replace(
+                  "android {",
+                  "android {\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }",
+                  1
+              )
+              deps = (
+                  "\ndependencies {\n"
+                  "    implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'\n"
+                  "    implementation 'io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1'\n"
+                  "}\n"
+              )
+              text = text + deps
+              with open(groovy_path, "w") as f:
+                  f.write(text)
+          EOF
+
+      - name: Get Flutter packages
+        run: flutter pub get
+
+      - name: Build Release APKs
+        run: flutter build apk --release --split-per-abi
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Favorite-Downloader-APKs
+          path: build/app/outputs/flutter-apk/*.apk
