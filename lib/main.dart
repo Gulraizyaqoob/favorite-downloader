@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:video_player/video_player.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -63,24 +65,28 @@ class _HomeScreenState extends State<HomeScreen> {
   final TextEditingController _endController =
       TextEditingController(text: '00:30');
   final TextEditingController _cutNameController =
-      TextEditingController(text: 'ringtone_cut');
+      TextEditingController(text: 'trimmed_clip');
 
   StreamSubscription? _downloadSub;
   StreamSubscription? _audioSub;
+  Timer? _videoPollTimer;
+  Timer? _prefetchDebounce;
 
-  // Navigation & Language ('en' default, 'ur' optional)
   int _currentTab = 0;
   String _lang = 'en';
   bool get _isUr => _lang == 'ur';
 
-  // Engine & Permissions
   bool _engineReady = false;
   bool _hasStoragePermission = true;
   bool _isUpdatingEngine = false;
 
-  // Download State
+  bool _isPrefetching = false;
+  String? _prefetchedUrl;
+  String? _prefetchedTitle;
+  int _prefetchedDurationSec = 0;
+
   bool _isDownloading = false;
-  String _downloadPhase = 'idle'; // idle, fetching, downloading, processing, done, error
+  String _downloadPhase = 'idle';
   double _downloadPercent = 0.0;
   String _downloadSpeed = '--';
   String _downloadSize = '--';
@@ -89,11 +95,14 @@ class _HomeScreenState extends State<HomeScreen> {
   String _lastSavedPath = '';
   String _errorMessage = '';
 
-  // Cutter & Audio Playback State
   List<Map<String, String>> _downloadedFiles = [];
   String? _selectedFilePath;
-  bool _isLoadingAudio = false;
-  bool _audioLoaded = false;
+  bool _isSelectedVideo = false;
+  String _cutOutputMode = 'audio';
+  VideoPlayerController? _videoController;
+
+  bool _isLoadingMedia = false;
+  bool _mediaLoaded = false;
   bool _isPlaying = false;
   bool _isPreviewingCut = false;
   bool _isCutting = false;
@@ -105,7 +114,6 @@ class _HomeScreenState extends State<HomeScreen> {
   String _cutStatus = '';
   bool _cutStatusIsError = false;
 
-  // Video Quality Options (240p up to 4K)
   static const List<Map<String, String>> _videoQualities = [
     {'id': '240', 'label': '240p', 'sub': 'Saver'},
     {'id': '360', 'label': '360p', 'sub': 'Low'},
@@ -116,7 +124,6 @@ class _HomeScreenState extends State<HomeScreen> {
     {'id': '2160', 'label': '4K', 'sub': '2160p'},
   ];
 
-  // Audio Bitrate Options
   static const List<Map<String, String>> _audioBitrates = [
     {'id': '128', 'label': '128 kbps', 'sub': 'Small'},
     {'id': '192', 'label': '192 kbps', 'sub': 'Balanced'},
@@ -124,6 +131,21 @@ class _HomeScreenState extends State<HomeScreen> {
   ];
 
   String _t(String en, String ur) => _isUr ? ur : en;
+
+  bool _isVideoFile(String path) {
+    final lower = path.toLowerCase();
+    return lower.endsWith('.mp4') ||
+        lower.endsWith('.mkv') ||
+        lower.endsWith('.webm') ||
+        lower.endsWith('.mov') ||
+        lower.endsWith('.m4v') ||
+        lower.endsWith('.avi');
+  }
+
+  bool _isYouTubeUrl(String url) {
+    final lower = url.toLowerCase();
+    return lower.contains('youtube.com/') || lower.contains('youtu.be/');
+  }
 
   @override
   void initState() {
@@ -139,6 +161,9 @@ class _HomeScreenState extends State<HomeScreen> {
   void dispose() {
     _downloadSub?.cancel();
     _audioSub?.cancel();
+    _videoPollTimer?.cancel();
+    _prefetchDebounce?.cancel();
+    _videoController?.dispose();
     _methodChannel.invokeMethod('audioStop').catchError((_) {});
     _urlController.dispose();
     _startController.dispose();
@@ -159,13 +184,12 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await _methodChannel.invokeMethod('requestNotificationPermission');
     } catch (_) {}
+
     try {
       await _methodChannel.invokeMethod('initEngine');
       await _loadDownloadedFiles();
       if (!mounted) return;
-      setState(() {
-        _engineReady = true;
-      });
+      setState(() => _engineReady = true);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -181,6 +205,54 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await _methodChannel.invokeMethod('setLanguage', {'lang': next});
     } catch (_) {}
+  }
+
+  void _schedulePrefetch(String rawUrl) {
+    _prefetchDebounce?.cancel();
+    final url = rawUrl.trim();
+    if (!_isYouTubeUrl(url)) {
+      if (_prefetchedTitle != null || _isPrefetching) {
+        setState(() {
+          _isPrefetching = false;
+          _prefetchedUrl = null;
+          _prefetchedTitle = null;
+          _prefetchedDurationSec = 0;
+        });
+      }
+      return;
+    }
+    if (url == _prefetchedUrl && _prefetchedTitle != null) return;
+
+    _prefetchDebounce = Timer(const Duration(milliseconds: 350), () {
+      _runPrefetch(url);
+    });
+  }
+
+  Future<void> _runPrefetch(String url) async {
+    if (!mounted) return;
+    setState(() {
+      _isPrefetching = true;
+      _prefetchedUrl = url;
+      _prefetchedTitle = null;
+      _prefetchedDurationSec = 0;
+    });
+
+    try {
+      final dynamic res =
+          await _methodChannel.invokeMethod('prefetchUrl', {'url': url});
+      if (!mounted || _urlController.text.trim() != url) return;
+      if (res is Map) {
+        setState(() {
+          _isPrefetching = false;
+          _prefetchedTitle = (res['title'] as String?) ?? '';
+          _prefetchedDurationSec = (res['durationSec'] as num?)?.toInt() ?? 0;
+        });
+      } else {
+        setState(() => _isPrefetching = false);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _isPrefetching = false);
+    }
   }
 
   void _listenToDownloadProgress() {
@@ -224,7 +296,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   void _listenToAudioProgress() {
     _audioSub = _audioProgressChannel.receiveBroadcastStream().listen((event) {
-      if (!mounted || event is! Map) return;
+      if (!mounted || _isSelectedVideo || event is! Map) return;
       final int pos = (event['position'] as num?)?.toInt() ?? _positionMs;
       final int dur = (event['duration'] as num?)?.toInt() ?? _durationMs;
       final bool playing = (event['isPlaying'] as bool?) ?? false;
@@ -324,112 +396,265 @@ class _HomeScreenState extends State<HomeScreen> {
       });
 
       if (target != null) {
-        await _loadAudioForCutter(target);
+        await _loadMediaForCutter(target);
       }
     } catch (_) {}
   }
 
-  Future<void> _loadAudioForCutter(String path) async {
+  Future<void> _disposeVideoController() async {
+    _videoPollTimer?.cancel();
+    _videoPollTimer = null;
+    final old = _videoController;
+    _videoController = null;
+    if (old != null) {
+      try {
+        await old.pause();
+        await old.dispose();
+      } catch (_) {}
+    }
+  }
+
+  void _startVideoPositionPolling() {
+    _videoPollTimer?.cancel();
+    _videoPollTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
+      final vc = _videoController;
+      if (!mounted || vc == null || !vc.value.isInitialized) {
+        _videoPollTimer?.cancel();
+        return;
+      }
+      final val = vc.value;
+      final int pos = val.position.inMilliseconds;
+      final int dur = val.duration.inMilliseconds;
+      final bool playing = val.isPlaying;
+
+      if (_isPreviewingCut && playing && pos >= _endMs) {
+        vc.pause();
+        vc.seekTo(Duration(milliseconds: _endMs));
+        setState(() {
+          _positionMs = _endMs;
+          _isPlaying = false;
+          _isPreviewingCut = false;
+        });
+        _videoPollTimer?.cancel();
+        return;
+      }
+
+      setState(() {
+        _positionMs = pos.clamp(0, dur > 0 ? dur : pos);
+        if (dur > 0) _durationMs = dur;
+        _isPlaying = playing;
+      });
+
+      if (!playing) {
+        _videoPollTimer?.cancel();
+      }
+    });
+  }
+
+  Future<void> _loadMediaForCutter(String path) async {
+    final bool isVid = _isVideoFile(path);
+
+    await _disposeVideoController();
+    try {
+      await _methodChannel.invokeMethod('audioStop');
+    } catch (_) {}
+
+    if (!mounted) return;
     setState(() {
-      _isLoadingAudio = true;
-      _audioLoaded = false;
+      _isSelectedVideo = isVid;
+      _cutOutputMode = isVid ? 'video' : 'audio';
+      _isLoadingMedia = true;
+      _mediaLoaded = false;
       _isPlaying = false;
       _isPreviewingCut = false;
       _positionMs = 0;
+      _cutStatus = '';
     });
 
-    try {
-      final int dur =
-          (await _methodChannel.invokeMethod('audioLoad', {'path': path})
-                  as num?)
-              ?.toInt() ??
-          0;
-      if (!mounted) return;
+    final fileName = path.split('/').last;
+    final baseName = fileName.contains('.')
+        ? fileName.substring(0, fileName.lastIndexOf('.'))
+        : fileName;
+    final cleanBase = baseName
+        .replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_')
+        .replaceAll(RegExp(r'_+'), '_');
+    final shortName =
+        cleanBase.length > 24 ? cleanBase.substring(0, 24) : cleanBase;
 
-      final int defaultEnd = dur > 30000 ? 30000 : dur;
-      final fileName = path.split('/').last;
-      final baseName = fileName.contains('.')
-          ? fileName.substring(0, fileName.lastIndexOf('.'))
-          : fileName;
-      final cleanBase = baseName
-          .replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '_')
-          .replaceAll(RegExp(r'_+'), '_');
-      final shortName =
-          cleanBase.length > 24 ? cleanBase.substring(0, 24) : cleanBase;
+    if (isVid) {
+      try {
+        final controller = VideoPlayerController.file(File(path));
+        await controller.initialize();
+        if (!mounted || _selectedFilePath != path) {
+          await controller.dispose();
+          return;
+        }
+        final int dur = controller.value.duration.inMilliseconds;
+        final int defaultEnd = dur > 30000 ? 30000 : dur;
 
-      setState(() {
-        _isLoadingAudio = false;
-        _audioLoaded = dur > 0;
-        _durationMs = dur;
-        _positionMs = 0;
-        _startMs = 0;
-        _endMs = defaultEnd;
-        _startController.text = _formatMs(_startMs);
-        _endController.text = _formatMs(_endMs);
-        _cutNameController.text =
-            '${shortName.isEmpty ? "ringtone" : shortName}_cut';
-      });
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _isLoadingAudio = false;
-        _audioLoaded = false;
-        _cutStatus = _t('Could not load audio: $e', 'آڈیو لوڈ نہیں ہوسکی: $e');
-        _cutStatusIsError = true;
-      });
+        setState(() {
+          _videoController = controller;
+          _isLoadingMedia = false;
+          _mediaLoaded = dur > 0;
+          _durationMs = dur;
+          _positionMs = 0;
+          _startMs = 0;
+          _endMs = defaultEnd;
+          _startController.text = _formatMs(_startMs);
+          _endController.text = _formatMs(_endMs);
+          _cutNameController.text =
+              '${shortName.isEmpty ? "video" : shortName}_cut';
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _isLoadingMedia = false;
+          _mediaLoaded = false;
+          _cutStatus = _t('Could not load video: $e', 'ویڈیو لوڈ نہیں ہوسکی: $e');
+          _cutStatusIsError = true;
+        });
+      }
+    } else {
+      try {
+        final int dur =
+            (await _methodChannel.invokeMethod('audioLoad', {'path': path})
+                    as num?)
+                ?.toInt() ??
+            0;
+        if (!mounted || _selectedFilePath != path) return;
+
+        final int defaultEnd = dur > 30000 ? 30000 : dur;
+        setState(() {
+          _isLoadingMedia = false;
+          _mediaLoaded = dur > 0;
+          _durationMs = dur;
+          _positionMs = 0;
+          _startMs = 0;
+          _endMs = defaultEnd;
+          _startController.text = _formatMs(_startMs);
+          _endController.text = _formatMs(_endMs);
+          _cutNameController.text =
+              '${shortName.isEmpty ? "ringtone" : shortName}_cut';
+        });
+      } catch (e) {
+        if (!mounted) return;
+        setState(() {
+          _isLoadingMedia = false;
+          _mediaLoaded = false;
+          _cutStatus = _t('Could not load audio: $e', 'آڈیو لوڈ نہیں ہوسکی: $e');
+          _cutStatusIsError = true;
+        });
+      }
     }
   }
 
   Future<void> _togglePlayPause() async {
-    if (!_audioLoaded) return;
-    if (_isPlaying) {
-      await _methodChannel.invokeMethod('audioPause');
-      setState(() {
-        _isPlaying = false;
-        _isPreviewingCut = false;
-      });
+    if (!_mediaLoaded) return;
+    if (_isSelectedVideo) {
+      final vc = _videoController;
+      if (vc == null || !vc.value.isInitialized) return;
+      if (vc.value.isPlaying) {
+        await vc.pause();
+        _videoPollTimer?.cancel();
+        setState(() {
+          _isPlaying = false;
+          _isPreviewingCut = false;
+        });
+      } else {
+        if (_positionMs >= _durationMs - 300) {
+          await vc.seekTo(Duration(milliseconds: _startMs));
+        }
+        await vc.play();
+        setState(() {
+          _isPlaying = true;
+          _isPreviewingCut = false;
+        });
+        _startVideoPositionPolling();
+      }
     } else {
-      final int from =
-          (_positionMs >= _durationMs - 300) ? _startMs : _positionMs;
-      await _methodChannel.invokeMethod('audioPlay', {
-        'fromMs': from,
-        'endMs': null,
-      });
-      setState(() {
-        _isPlaying = true;
-        _isPreviewingCut = false;
-      });
+      if (_isPlaying) {
+        await _methodChannel.invokeMethod('audioPause');
+        setState(() {
+          _isPlaying = false;
+          _isPreviewingCut = false;
+        });
+      } else {
+        final int from =
+            (_positionMs >= _durationMs - 300) ? _startMs : _positionMs;
+        await _methodChannel.invokeMethod('audioPlay', {
+          'fromMs': from,
+          'endMs': null,
+        });
+        setState(() {
+          _isPlaying = true;
+          _isPreviewingCut = false;
+        });
+      }
     }
   }
 
   Future<void> _previewSelectedRange() async {
-    if (!_audioLoaded || _endMs <= _startMs) return;
-    await _methodChannel.invokeMethod('audioPlay', {
-      'fromMs': _startMs,
-      'endMs': _endMs,
-    });
-    setState(() {
-      _positionMs = _startMs;
-      _isPlaying = true;
-      _isPreviewingCut = true;
-    });
+    if (!_mediaLoaded || _endMs <= _startMs) return;
+    if (_isSelectedVideo) {
+      final vc = _videoController;
+      if (vc == null || !vc.value.isInitialized) return;
+      await vc.seekTo(Duration(milliseconds: _startMs));
+      await vc.play();
+      setState(() {
+        _positionMs = _startMs;
+        _isPlaying = true;
+        _isPreviewingCut = true;
+      });
+      _startVideoPositionPolling();
+    } else {
+      await _methodChannel.invokeMethod('audioPlay', {
+        'fromMs': _startMs,
+        'endMs': _endMs,
+      });
+      setState(() {
+        _positionMs = _startMs;
+        _isPlaying = true;
+        _isPreviewingCut = true;
+      });
+    }
   }
 
   Future<void> _stopPlayback() async {
-    if (!_audioLoaded) return;
-    await _methodChannel.invokeMethod('audioStop');
-    setState(() {
-      _isPlaying = false;
-      _isPreviewingCut = false;
-      _positionMs = _startMs;
-    });
+    if (!_mediaLoaded) return;
+    if (_isSelectedVideo) {
+      final vc = _videoController;
+      _videoPollTimer?.cancel();
+      if (vc != null && vc.value.isInitialized) {
+        await vc.pause();
+        await vc.seekTo(Duration(milliseconds: _startMs));
+      }
+      setState(() {
+        _isPlaying = false;
+        _isPreviewingCut = false;
+        _positionMs = _startMs;
+      });
+    } else {
+      await _methodChannel.invokeMethod('audioStop');
+      setState(() {
+        _isPlaying = false;
+        _isPreviewingCut = false;
+        _positionMs = _startMs;
+      });
+    }
   }
 
   Future<void> _seekTo(int ms) async {
-    if (!_audioLoaded || _durationMs <= 0) return;
+    if (!_mediaLoaded || _durationMs <= 0) return;
     final clamped = ms.clamp(0, _durationMs);
     setState(() => _positionMs = clamped);
-    await _methodChannel.invokeMethod('audioSeek', {'positionMs': clamped});
+    if (_isSelectedVideo) {
+      final vc = _videoController;
+      if (vc != null && vc.value.isInitialized) {
+        await vc.seekTo(Duration(milliseconds: clamped));
+      }
+    } else {
+      await _methodChannel.invokeMethod('audioSeek', {'positionMs': clamped});
+    }
   }
 
   void _onStartFieldChanged(String value) {
@@ -437,6 +662,9 @@ class _HomeScreenState extends State<HomeScreen> {
     if (parsed == null || _durationMs <= 0) return;
     if (parsed < _endMs && parsed <= _durationMs) {
       setState(() => _startMs = parsed);
+      if (_isSelectedVideo && !_isPlaying) {
+        _seekTo(parsed);
+      }
     }
   }
 
@@ -445,13 +673,18 @@ class _HomeScreenState extends State<HomeScreen> {
     if (parsed == null || _durationMs <= 0) return;
     if (parsed > _startMs && parsed <= _durationMs) {
       setState(() => _endMs = parsed);
+      if (_isSelectedVideo && !_isPlaying) {
+        _seekTo(parsed);
+      }
     }
   }
 
   Future<void> _pasteUrl() async {
     final data = await Clipboard.getData(Clipboard.kTextPlain);
     if (data?.text != null && data!.text!.trim().isNotEmpty) {
-      setState(() => _urlController.text = data.text!.trim());
+      final text = data.text!.trim();
+      setState(() => _urlController.text = text);
+      _schedulePrefetch(text);
     }
   }
 
@@ -490,6 +723,10 @@ class _HomeScreenState extends State<HomeScreen> {
         'ایپ تیار ہو رہی ہے، ایک سیکنڈ انتظار کریں...',
       ));
       return;
+    }
+
+    if (_isYouTubeUrl(url) && _prefetchedUrl != url) {
+      _runPrefetch(url);
     }
 
     String selectedMode = 'video';
@@ -533,7 +770,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                     ),
-                    const SizedBox(height: 18),
+                    const SizedBox(height: 16),
                     Text(
                       _t('Download Options', 'ڈاؤن لوڈ آپشنز'),
                       style: const TextStyle(
@@ -542,15 +779,27 @@ class _HomeScreenState extends State<HomeScreen> {
                         letterSpacing: -0.3,
                       ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      _t(
-                        'Choose format and quality before downloading',
-                        'ڈاؤن لوڈ شروع کرنے سے پہلے فارمیٹ اور کوالٹی منتخب کریں',
+                    if (_prefetchedTitle != null &&
+                        _prefetchedTitle!.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        _prefetchedTitle!,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            fontSize: 12.5, color: Color(0xFF00E5B8)),
                       ),
-                      style:
-                          const TextStyle(fontSize: 13, color: Colors.white54),
-                    ),
+                    ] else ...[
+                      const SizedBox(height: 4),
+                      Text(
+                        _t(
+                          'Choose format and quality before downloading',
+                          'ڈاؤن لوڈ شروع کرنے سے پہلے فارمیٹ اور کوالٹی منتخب کریں',
+                        ),
+                        style: const TextStyle(
+                            fontSize: 13, color: Colors.white54),
+                      ),
+                    ],
                     const SizedBox(height: 18),
 
                     Row(
@@ -872,6 +1121,13 @@ class _HomeScreenState extends State<HomeScreen> {
       );
     } on PlatformException catch (e) {
       if (!mounted) return;
+      if (e.code == 'CANCELLED') {
+        setState(() {
+          _isDownloading = false;
+          _downloadPhase = 'idle';
+        });
+        return;
+      }
       setState(() {
         _isDownloading = false;
         _downloadPhase = 'error';
@@ -892,7 +1148,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _showSnack(_t('Download cancelled', 'ڈاؤن لوڈ منسوخ کر دی گئی'));
   }
 
-  Future<void> _cutAudio() async {
+  Future<void> _cutMedia() async {
     if (_selectedFilePath == null || _selectedFilePath!.isEmpty) {
       _showSnack(_t(
         'Please select a file to cut first',
@@ -902,30 +1158,40 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     if (_isPlaying) {
-      await _methodChannel.invokeMethod('audioPause');
+      await _togglePlayPause();
     }
+
+    final String effectiveMode = _isSelectedVideo ? _cutOutputMode : 'audio';
 
     setState(() {
       _isCutting = true;
-      _cutStatus = _t('Trimming audio...', 'آڈیو کٹ کی جا رہی ہے...');
+      _cutStatus = effectiveMode == 'video'
+          ? _t('Cutting HD video (lossless)...', 'ویڈیو کٹ کی جا رہی ہے...')
+          : _t('Cutting audio (MP3)...', 'آڈیو کٹ کی جا رہی ہے...');
       _cutStatusIsError = false;
     });
 
     try {
-      final String outputPath = await _methodChannel.invokeMethod('cutAudio', {
+      final String outputPath = await _methodChannel.invokeMethod('cutMedia', {
         'inputPath': _selectedFilePath,
         'startTime': _startController.text.trim(),
         'endTime': _endController.text.trim(),
         'outputName': _cutNameController.text.trim(),
+        'outputMode': effectiveMode,
       });
 
       if (!mounted) return;
       setState(() {
         _isCutting = false;
-        _cutStatus = _t(
-          'Saved ringtone: ${outputPath.split('/').last}',
-          'رنگ ٹون سیو ہوگئی: ${outputPath.split('/').last}',
-        );
+        _cutStatus = effectiveMode == 'video'
+            ? _t(
+                'Saved video clip: ${outputPath.split('/').last}',
+                'ویڈیو کلپ سیو ہوگیا: ${outputPath.split('/').last}',
+              )
+            : _t(
+                'Saved ringtone: ${outputPath.split('/').last}',
+                'رنگ ٹون سیو ہوگئی: ${outputPath.split('/').last}',
+              );
         _cutStatusIsError = false;
       });
 
@@ -967,17 +1233,17 @@ class _HomeScreenState extends State<HomeScreen> {
         final double width = constraints.maxWidth;
         return GestureDetector(
           onTapDown: (details) {
-            if (!_audioLoaded || _durationMs <= 0) return;
+            if (!_mediaLoaded || _durationMs <= 0) return;
             final frac = (details.localPosition.dx / width).clamp(0.0, 1.0);
             _seekTo((frac * _durationMs).round());
           },
           onHorizontalDragUpdate: (details) {
-            if (!_audioLoaded || _durationMs <= 0) return;
+            if (!_mediaLoaded || _durationMs <= 0) return;
             final frac = (details.localPosition.dx / width).clamp(0.0, 1.0);
             _seekTo((frac * _durationMs).round());
           },
           child: Container(
-            height: 68,
+            height: 62,
             width: width,
             decoration: BoxDecoration(
               color: const Color(0xFF0A0F1A),
@@ -991,7 +1257,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: List.generate(42, (i) {
-                      final h = 14.0 + ((i * 23 + 11) % 36);
+                      final h = 14.0 + ((i * 23 + 11) % 34);
                       final barFrac = i / 42.0;
                       final inRange = barFrac >= startFrac && barFrac <= endFrac;
                       return Center(
@@ -1106,7 +1372,7 @@ class _HomeScreenState extends State<HomeScreen> {
     Color statusAccent;
     switch (_downloadPhase) {
       case 'fetching':
-        statusHeading = _t('Fetching stream link...', 'ویڈیو لنک نکالا جا رہا ہے...');
+        statusHeading = _t('Starting fast stream...', 'فوری لنک کنیکٹ ہو رہا ہے...');
         statusAccent = const Color(0xFF818CF8);
         break;
       case 'downloading':
@@ -1135,7 +1401,6 @@ class _HomeScreenState extends State<HomeScreen> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 6, 18, 24),
       children: [
-        // Sleek Hero Welcome Card (clean, NO engine credits)
         Container(
           padding: const EdgeInsets.all(20),
           decoration: BoxDecoration(
@@ -1251,7 +1516,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
         const SizedBox(height: 18),
 
-        // Modern URL Input Card
         Container(
           padding: const EdgeInsets.all(16),
           decoration: BoxDecoration(
@@ -1302,14 +1566,74 @@ class _HomeScreenState extends State<HomeScreen> {
                           tooltip: _t('Clear', 'صاف کریں'),
                           icon: const Icon(Icons.close_rounded,
                               size: 20, color: Colors.white54),
-                          onPressed: () =>
-                              setState(() => _urlController.clear()),
+                          onPressed: () {
+                            setState(() {
+                              _urlController.clear();
+                              _prefetchedTitle = null;
+                              _prefetchedUrl = null;
+                              _isPrefetching = false;
+                            });
+                          },
                         ),
                     ],
                   ),
                 ),
-                onChanged: (_) => setState(() {}),
+                onChanged: (val) {
+                  setState(() {});
+                  _schedulePrefetch(val);
+                },
               ),
+
+              if (_isPrefetching ||
+                  (_prefetchedTitle != null &&
+                      _prefetchedTitle!.isNotEmpty)) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0A0F1A),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(
+                      color: _isPrefetching
+                          ? Colors.white12
+                          : const Color(0xFF00E5B8).withAlpha(80),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      if (_isPrefetching)
+                        const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      else
+                        const Icon(Icons.bolt_rounded,
+                            size: 16, color: Color(0xFF00E5B8)),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          _isPrefetching
+                              ? _t('Preparing fast link...',
+                                  'فاسٹ لنک تیار ہو رہا ہے...')
+                              : '$_prefetchedTitle${_prefetchedDurationSec > 0 ? " (${_formatEta(_prefetchedDurationSec)})" : ""}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: _isPrefetching
+                                ? Colors.white60
+                                : const Color(0xFF6EE7B7),
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+
               const SizedBox(height: 14),
               Row(
                 children: [
@@ -1371,7 +1695,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
         const SizedBox(height: 18),
 
-        // Live Real-Time Download Status Card
         Container(
           padding: const EdgeInsets.all(18),
           decoration: BoxDecoration(
@@ -1577,7 +1900,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ],
           ),
           const SizedBox(height: 6),
-          ..._downloadedFiles.take(4).map((file) {
+          ..._downloadedFiles.take(5).map((file) {
             final name = file['name'] ?? '';
             final isMp3 = name.toLowerCase().endsWith('.mp3');
             return Container(
@@ -1628,7 +1951,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         _selectedFilePath = path;
                         _currentTab = 1;
                       });
-                      _loadAudioForCutter(path);
+                      _loadMediaForCutter(path);
                     }
                   },
                 ),
@@ -1642,6 +1965,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Widget _buildCutterTab() {
     final int selectedLenMs = (_endMs - _startMs).clamp(0, _durationMs);
+    final vc = _videoController;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(18, 6, 18, 24),
@@ -1675,15 +1999,15 @@ class _HomeScreenState extends State<HomeScreen> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            _t('Ringtone & Audio Cutter', 'آڈیو / رنگ ٹون کٹر'),
+                            _t('Video & Audio Cutter', 'ویڈیو اور آڈیو کٹر'),
                             style: const TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.w700,
                             ),
                           ),
                           Text(
-                            _t('Trim any downloaded song or video',
-                                'کسی بھی ڈاؤن لوڈ شدہ گانے یا ویڈیو کو کٹ کریں'),
+                            _t('Trim MP4 videos or MP3 ringtones',
+                                'MP4 ویڈیو کلپس یا MP3 رنگ ٹونز کٹ کریں'),
                             style: const TextStyle(
                                 fontSize: 11.5, color: Colors.white54),
                           ),
@@ -1706,7 +2030,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 value: _selectedFilePath,
                 dropdownColor: const Color(0xFF161F30),
                 decoration: InputDecoration(
-                  labelText: _t('Select Downloaded File', 'ڈاؤن لوڈ فائل منتخب کریں'),
+                  labelText:
+                      _t('Select Downloaded File', 'ڈاؤن لوڈ فائل منتخب کریں'),
                   filled: true,
                   fillColor: const Color(0xFF0A0F1A),
                   border: OutlineInputBorder(
@@ -1726,7 +2051,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 }).toList(),
                 onChanged: (val) {
                   setState(() => _selectedFilePath = val);
-                  if (val != null) _loadAudioForCutter(val);
+                  if (val != null) _loadMediaForCutter(val);
                 },
               ),
             ],
@@ -1745,19 +2070,20 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             child: Column(
               children: [
-                const Icon(Icons.library_music_outlined,
+                const Icon(Icons.video_library_outlined,
                     size: 46, color: Colors.white24),
                 const SizedBox(height: 12),
                 Text(
-                  _t('No downloaded files yet', 'ابھی کوئی فائل ڈاؤن لوڈ نہیں ہوئی'),
+                  _t('No downloaded files yet',
+                      'ابھی کوئی فائل ڈاؤن لوڈ نہیں ہوئی'),
                   style: const TextStyle(
                       fontSize: 15, fontWeight: FontWeight.w600),
                 ),
                 const SizedBox(height: 4),
                 Text(
                   _t(
-                    'Download a song or video first, then trim it here.',
-                    'پہلے کوئی گانا یا ویڈیو ڈاؤن لوڈ کریں، پھر یہاں سے رنگ ٹون بنائیں۔',
+                    'Download a video or song first, then preview and trim it here.',
+                    'پہلے کوئی ویڈیو یا گانا ڈاؤن لوڈ کریں، پھر یہاں پریویو دیکھ کر کٹ کریں۔',
                   ),
                   textAlign: TextAlign.center,
                   style: const TextStyle(fontSize: 12.5, color: Colors.white54),
@@ -1776,12 +2102,85 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (_isLoadingAudio)
+                if (_isLoadingMedia)
                   const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 20),
+                    padding: EdgeInsets.symmetric(vertical: 28),
                     child: Center(child: CircularProgressIndicator()),
                   )
-                else if (_audioLoaded && _durationMs > 0) ...[
+                else if (_mediaLoaded && _durationMs > 0) ...[
+                  if (_isSelectedVideo &&
+                      vc != null &&
+                      vc.value.isInitialized) ...[
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(16),
+                      child: Container(
+                        color: Colors.black,
+                        constraints: const BoxConstraints(maxHeight: 230),
+                        child: Stack(
+                          alignment: Alignment.center,
+                          children: [
+                            Center(
+                              child: AspectRatio(
+                                aspectRatio: vc.value.aspectRatio > 0
+                                    ? vc.value.aspectRatio
+                                    : 16 / 9,
+                                child: VideoPlayer(vc),
+                              ),
+                            ),
+                            Positioned.fill(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: _togglePlayPause,
+                                child: AnimatedOpacity(
+                                  opacity: _isPlaying ? 0.0 : 1.0,
+                                  duration: const Duration(milliseconds: 180),
+                                  child: Container(
+                                    color: Colors.black38,
+                                    child: Center(
+                                      child: Container(
+                                        padding: const EdgeInsets.all(12),
+                                        decoration: const BoxDecoration(
+                                          color: Color(0xCC00E5B8),
+                                          shape: BoxShape.circle,
+                                        ),
+                                        child: const Icon(
+                                          Icons.play_arrow_rounded,
+                                          size: 34,
+                                          color: Color(0xFF061318),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Positioned(
+                              top: 8,
+                              right: 8,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 8, vertical: 4),
+                                decoration: BoxDecoration(
+                                  color: Colors.black.withAlpha(160),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  '${_formatMs(_positionMs)} / ${_formatMs(_durationMs)}',
+                                  style: const TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                  ],
+
                   _buildVisualTimeline(),
                   const SizedBox(height: 10),
                   Row(
@@ -1846,12 +2245,16 @@ class _HomeScreenState extends State<HomeScreen> {
                         final int s = values.start.round();
                         final int e = values.end.round();
                         if (e - s < 1000) return;
+                        final bool startMoved = s != _startMs;
                         setState(() {
                           _startMs = s;
                           _endMs = e;
                           _startController.text = _formatMs(s);
                           _endController.text = _formatMs(e);
                         });
+                        if (_isSelectedVideo && !_isPlaying) {
+                          _seekTo(startMoved ? s : e);
+                        }
                       },
                     ),
                   ),
@@ -1871,7 +2274,8 @@ class _HomeScreenState extends State<HomeScreen> {
                                   ? Colors.black
                                   : Colors.white,
                               elevation: 0,
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(14),
                               ),
@@ -1904,15 +2308,21 @@ class _HomeScreenState extends State<HomeScreen> {
                               backgroundColor: const Color(0xFF6366F1),
                               foregroundColor: Colors.white,
                               elevation: 0,
-                              padding: const EdgeInsets.symmetric(horizontal: 10),
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 10),
                               shape: RoundedRectangleBorder(
                                 borderRadius: BorderRadius.circular(14),
                               ),
                             ),
                             onPressed: _previewSelectedRange,
-                            icon: const Icon(Icons.headphones_rounded, size: 18),
+                            icon: Icon(
+                              _isSelectedVideo
+                                  ? Icons.play_circle_outline_rounded
+                                  : Icons.headphones_rounded,
+                              size: 18,
+                            ),
                             label: Text(
-                              _t('Preview Cut', 'کٹ حصہ سنیں'),
+                              _t('Preview Cut', 'کٹ حصہ دیکھیں'),
                               maxLines: 1,
                               softWrap: false,
                               overflow: TextOverflow.ellipsis,
@@ -1942,6 +2352,44 @@ class _HomeScreenState extends State<HomeScreen> {
                     ],
                   ),
                   const SizedBox(height: 18),
+                ],
+
+                if (_isSelectedVideo) ...[
+                  Text(
+                    _t('Save Cut As', 'کس فارمیٹ میں سیو کریں'),
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white70,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: _buildModeCard(
+                          icon: Icons.movie_creation_outlined,
+                          title: _t('Video Clip', 'ویڈیو کلپ'),
+                          subtitle: 'MP4 • Lossless',
+                          selected: _cutOutputMode == 'video',
+                          accentColor: const Color(0xFF6366F1),
+                          onTap: () => setState(() => _cutOutputMode = 'video'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: _buildModeCard(
+                          icon: Icons.music_note_rounded,
+                          title: _t('Ringtone', 'آڈیو رنگ ٹون'),
+                          subtitle: 'MP3 Audio',
+                          selected: _cutOutputMode == 'audio',
+                          accentColor: const Color(0xFF00E5B8),
+                          onTap: () => setState(() => _cutOutputMode = 'audio'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
                 ],
 
                 Row(
@@ -1984,8 +2432,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 TextField(
                   controller: _cutNameController,
                   decoration: InputDecoration(
-                    labelText:
-                        _t('Output File Name (MP3)', 'نئی فائل کا نام (MP3)'),
+                    labelText: (_isSelectedVideo && _cutOutputMode == 'video')
+                        ? _t('Output File Name (MP4)', 'نئی فائل کا نام (MP4)')
+                        : _t('Output File Name (MP3)', 'نئی فائل کا نام (MP3)'),
                     prefixIcon: const Icon(Icons.drive_file_rename_outline,
                         color: Colors.white54),
                     filled: true,
@@ -2002,19 +2451,29 @@ class _HomeScreenState extends State<HomeScreen> {
                   height: 52,
                   child: ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(
-                      backgroundColor: const Color(0xFF00E5B8),
-                      foregroundColor: const Color(0xFF061318),
+                      backgroundColor:
+                          (_isSelectedVideo && _cutOutputMode == 'video')
+                              ? const Color(0xFF6366F1)
+                              : const Color(0xFF00E5B8),
+                      foregroundColor:
+                          (_isSelectedVideo && _cutOutputMode == 'video')
+                              ? Colors.white
+                              : const Color(0xFF061318),
                       elevation: 0,
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(16),
                       ),
                     ),
-                    onPressed: _isCutting ? null : _cutAudio,
+                    onPressed: _isCutting ? null : _cutMedia,
                     icon: const Icon(Icons.content_cut_rounded),
                     label: Text(
                       _isCutting
-                          ? _t('Saving Ringtone...', 'سیو ہو رہا ہے...')
-                          : _t('Cut & Save MP3', 'کٹ کریں اور MP3 سیو کریں'),
+                          ? _t('Cutting...', 'کٹنگ ہو رہی ہے...')
+                          : (_isSelectedVideo && _cutOutputMode == 'video')
+                              ? _t('Cut & Save MP4 Video',
+                                  'ویڈیو کٹ کریں اور MP4 سیو کریں')
+                              : _t('Cut & Save MP3',
+                                  'کٹ کریں اور MP3 سیو کریں'),
                       style: const TextStyle(
                         fontSize: 15,
                         fontWeight: FontWeight.w800,
@@ -2061,7 +2520,6 @@ class _HomeScreenState extends State<HomeScreen> {
         body: SafeArea(
           child: Column(
             children: [
-              // Clean Modern Top Header Bar
               Padding(
                 padding:
                     const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
@@ -2077,7 +2535,6 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                       ),
                     ),
-                    // Language Switcher Pill (EN / اردو)
                     InkWell(
                       borderRadius: BorderRadius.circular(20),
                       onTap: _toggleLanguage,
@@ -2154,7 +2611,12 @@ class _HomeScreenState extends State<HomeScreen> {
             backgroundColor: Colors.transparent,
             indicatorColor: const Color(0xFF00E5B8).withAlpha(35),
             selectedIndex: _currentTab,
-            onDestinationSelected: (idx) => setState(() => _currentTab = idx),
+            onDestinationSelected: (idx) {
+              if (idx != 1 && _isPlaying) {
+                _togglePlayPause();
+              }
+              setState(() => _currentTab = idx);
+            },
             destinations: [
               NavigationDestination(
                 icon: const Icon(Icons.download_outlined),
@@ -2166,7 +2628,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 icon: const Icon(Icons.content_cut_outlined),
                 selectedIcon: const Icon(Icons.content_cut_rounded,
                     color: Color(0xFF00E5B8)),
-                label: _t('Ringtone Cutter', 'رنگ ٹون کٹر'),
+                label: _t('Media Cutter', 'میڈیا کٹر'),
               ),
             ],
           ),
