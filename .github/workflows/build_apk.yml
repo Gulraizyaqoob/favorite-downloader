@@ -38,7 +38,7 @@ jobs:
           cp custom_android/MainActivity.kt android/app/src/main/kotlin/com/favorite/favorite_downloader/MainActivity.kt
           cp custom_android/AndroidManifest.xml android/app/src/main/AndroidManifest.xml
 
-      - name: Patch Gradle for Python (yt-dlp) and FFmpeg
+      - name: Patch Gradle for Python (yt-dlp), FFmpeg, and No-R8 Crash Fix
         run: |
           python3 - << 'EOF'
           import os
@@ -56,6 +56,12 @@ jobs:
                   "android {",
                   "android {\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }",
                   1
+              )
+              text = re.sub(
+                  r'(release\s*\{)',
+                  r'\1\n            isMinifyEnabled = false\n            isShrinkResources = false',
+                  text,
+                  count=1
               )
               deps = (
                   "\ndependencies {\n"
@@ -77,6 +83,12 @@ jobs:
                   "android {\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }",
                   1
               )
+              text = re.sub(
+                  r'(release\s*\{)',
+                  r'\1\n            minifyEnabled false\n            shrinkResources false',
+                  text,
+                  count=1
+              )
               deps = (
                   "\ndependencies {\n"
                   "    implementation 'io.github.junkfood02.youtubedl-android:library:0.18.1'\n"
@@ -93,8 +105,10 @@ jobs:
 
       - name: Generate App Launcher Icons
         run: |
-          if grep -q "flutter_launcher_icons:" pubspec.yaml; then
+          if [ -f "assets/app_icon.png" ] && grep -q "flutter_launcher_icons:" pubspec.yaml; then
             dart run flutter_launcher_icons
+          else
+            echo "Skipping launcher icon generation (assets/app_icon.png not found)"
           fi
 
       - name: Build Release APKs
@@ -110,5 +124,5 @@ jobs:
           else
             gh release create "$TAG" build/app/outputs/flutter-apk/*.apk \
               --title "Favorite Downloader ($TAG)" \
-              --notes "Favorite Downloader APK build"
+              --notes "Favorite Downloader APK build (Android 15 + Crash Fix)"
           fi
