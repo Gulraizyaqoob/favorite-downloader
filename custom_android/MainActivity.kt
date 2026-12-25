@@ -1,18 +1,26 @@
 package com.favorite.favorite_downloader
 
 import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.media.MediaPlayer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
@@ -22,7 +30,197 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
+
+class DownloadNotificationService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "favorite_downloader_progress_channel"
+        const val DONE_CHANNEL_ID = "favorite_downloader_done_channel"
+        const val FOREGROUND_NOTIF_ID = 7001
+        const val COMPLETE_NOTIF_ID = 7002
+
+        const val ACTION_START = "com.favorite.downloader.ACTION_START"
+        const val ACTION_UPDATE = "com.favorite.downloader.ACTION_UPDATE"
+        const val ACTION_FINISH = "com.favorite.downloader.ACTION_FINISH"
+        const val ACTION_STOP = "com.favorite.downloader.ACTION_STOP"
+
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_TEXT = "text"
+        const val EXTRA_PROGRESS = "progress"
+        const val EXTRA_INDETERMINATE = "indeterminate"
+        const val EXTRA_SUCCESS = "success"
+
+        fun ensureChannels(context: Context) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+                val progressChannel = NotificationChannel(
+                    CHANNEL_ID,
+                    "Download Progress",
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    description = "Shows live download progress, speed, and remaining percentage"
+                    setShowBadge(false)
+                    enableVibration(false)
+                    setSound(null, null)
+                }
+
+                val doneChannel = NotificationChannel(
+                    DONE_CHANNEL_ID,
+                    "Download Alerts",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                ).apply {
+                    description = "Notifies when a download finishes or fails"
+                }
+
+                nm.createNotificationChannel(progressChannel)
+                nm.createNotificationChannel(doneChannel)
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        ensureChannels(this)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureChannels(this)
+        val action = intent?.action ?: ACTION_START
+
+        when (action) {
+            ACTION_START -> {
+                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Favorite Downloader"
+                val text = intent?.getStringExtra(EXTRA_TEXT) ?: "Starting download..."
+                val notif = buildProgressNotification(title, text, 0, true)
+                startForegroundSafe(notif)
+            }
+
+            ACTION_UPDATE -> {
+                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Downloading..."
+                val text = intent?.getStringExtra(EXTRA_TEXT) ?: ""
+                val progress = intent?.getIntExtra(EXTRA_PROGRESS, 0) ?: 0
+                val indeterminate = intent?.getBooleanExtra(EXTRA_INDETERMINATE, false) ?: false
+                val notif = buildProgressNotification(title, text, progress, indeterminate)
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(FOREGROUND_NOTIF_ID, notif)
+            }
+
+            ACTION_FINISH -> {
+                val title = intent?.getStringExtra(EXTRA_TITLE) ?: "Download Complete"
+                val text = intent?.getStringExtra(EXTRA_TEXT) ?: ""
+                val success = intent?.getBooleanExtra(EXTRA_SUCCESS, true) ?: true
+                stopForegroundSafe()
+                showCompletionNotification(title, text, success)
+                stopSelf()
+            }
+
+            ACTION_STOP -> {
+                stopForegroundSafe()
+                stopSelf()
+            }
+        }
+
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundSafe(notification: Notification) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    FOREGROUND_NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(FOREGROUND_NOTIF_ID, notification)
+            }
+        } catch (_: Throwable) {
+            try {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(FOREGROUND_NOTIF_ID, notification)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun stopForegroundSafe() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(FOREGROUND_NOTIF_ID)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun createOpenAppIntent(): PendingIntent {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        return PendingIntent.getActivity(this, 100, openIntent, piFlags)
+    }
+
+    private fun buildProgressNotification(
+        title: String,
+        text: String,
+        progress: Int,
+        indeterminate: Boolean
+    ): Notification {
+        val clamped = progress.coerceIn(0, 100)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setProgress(100, clamped, indeterminate)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setContentIntent(createOpenAppIntent())
+            .build()
+    }
+
+    private fun showCompletionNotification(title: String, text: String, success: Boolean) {
+        try {
+            val icon = if (success) {
+                android.R.drawable.stat_sys_download_done
+            } else {
+                android.R.drawable.stat_notify_error
+            }
+            val notif = NotificationCompat.Builder(this, DONE_CHANNEL_ID)
+                .setSmallIcon(icon)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                .setContentIntent(createOpenAppIntent())
+                .build()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(COMPLETE_NOTIF_ID, notif)
+        } catch (_: Throwable) {
+        }
+    }
+}
 
 class MainActivity : FlutterActivity() {
     private val METHOD_CHANNEL = "com.favorite.downloader/methods"
@@ -37,6 +235,10 @@ class MainActivity : FlutterActivity() {
     private var downloadEventSink: EventChannel.EventSink? = null
     private var audioEventSink: EventChannel.EventSink? = null
     private var currentProcessId: String? = null
+    @Volatile
+    private var downloadCancelledByUser = false
+    @Volatile
+    private var lastNotifUpdateMs = 0L
 
     private var mediaPlayer: MediaPlayer? = null
     private var previewEndMs: Int? = null
@@ -93,6 +295,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        DownloadNotificationService.ensureChannels(applicationContext)
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, PROGRESS_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -140,6 +343,11 @@ class MainActivity : FlutterActivity() {
                         result.success(true)
                     }
 
+                    "requestNotificationPermission" -> {
+                        requestNotificationPermission()
+                        result.success(true)
+                    }
+
                     "initEngine" -> {
                         executor.execute {
                             try {
@@ -163,16 +371,19 @@ class MainActivity : FlutterActivity() {
                         val mode = call.argument<String>("mode") ?: "video"
                         val quality = call.argument<String>("quality") ?: "1080"
                         val audioBitrate = call.argument<String>("audioBitrate") ?: "192"
+                        requestNotificationPermission()
                         startDownload(url, mode, quality, audioBitrate, result)
                     }
 
                     "cancelDownload" -> {
+                        downloadCancelledByUser = true
                         try {
                             currentProcessId?.let {
                                 YoutubeDL.getInstance().destroyProcessById(it)
                             }
                         } catch (_: Throwable) {
                         }
+                        stopDownloadNotification()
                         result.success(true)
                     }
 
@@ -268,14 +479,97 @@ class MainActivity : FlutterActivity() {
         super.onDestroy()
     }
 
+    private fun startDownloadNotification(title: String, text: String) {
+        try {
+            val intent = Intent(applicationContext, DownloadNotificationService::class.java).apply {
+                action = DownloadNotificationService.ACTION_START
+                putExtra(DownloadNotificationService.EXTRA_TITLE, title)
+                putExtra(DownloadNotificationService.EXTRA_TEXT, text)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ContextCompat.startForegroundService(applicationContext, intent)
+            } else {
+                applicationContext.startService(intent)
+            }
+            lastNotifUpdateMs = System.currentTimeMillis()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun updateDownloadNotification(
+        title: String,
+        text: String,
+        progress: Int,
+        indeterminate: Boolean,
+        force: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastNotifUpdateMs) < 550L) return
+        lastNotifUpdateMs = now
+
+        try {
+            val intent = Intent(applicationContext, DownloadNotificationService::class.java).apply {
+                action = DownloadNotificationService.ACTION_UPDATE
+                putExtra(DownloadNotificationService.EXTRA_TITLE, title)
+                putExtra(DownloadNotificationService.EXTRA_TEXT, text)
+                putExtra(DownloadNotificationService.EXTRA_PROGRESS, progress)
+                putExtra(DownloadNotificationService.EXTRA_INDETERMINATE, indeterminate)
+            }
+            applicationContext.startService(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun finishDownloadNotification(title: String, text: String, success: Boolean) {
+        try {
+            val intent = Intent(applicationContext, DownloadNotificationService::class.java).apply {
+                action = DownloadNotificationService.ACTION_FINISH
+                putExtra(DownloadNotificationService.EXTRA_TITLE, title)
+                putExtra(DownloadNotificationService.EXTRA_TEXT, text)
+                putExtra(DownloadNotificationService.EXTRA_SUCCESS, success)
+            }
+            applicationContext.startService(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun stopDownloadNotification() {
+        try {
+            val intent = Intent(applicationContext, DownloadNotificationService::class.java).apply {
+                action = DownloadNotificationService.ACTION_STOP
+            }
+            applicationContext.startService(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun requestNotificationPermission() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.POST_NOTIFICATIONS
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    ActivityCompat.requestPermissions(
+                        this,
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        102
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
     private fun formatFileSize(bytes: Long): String {
         if (bytes < 1024) return "$bytes B"
         val kb = bytes / 1024.0
-        if (kb < 1024) return String.format("%.1f KB", kb)
+        if (kb < 1024) return String.format(Locale.US, "%.1f KB", kb)
         val mb = kb / 1024.0
-        if (mb < 1024) return String.format("%.1f MB", mb)
+        if (mb < 1024) return String.format(Locale.US, "%.1f MB", mb)
         val gb = mb / 1024.0
-        return String.format("%.2f GB", gb)
+        return String.format(Locale.US, "%.2f GB", gb)
     }
 
     private fun hasPublicStorageAccess(): Boolean {
@@ -494,6 +788,58 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun buildDownloadRequest(
+        url: String,
+        outDir: File,
+        mode: String,
+        quality: String,
+        audioBitrate: String,
+        playerClient: String?,
+        forceSingleStream: Boolean
+    ): YoutubeDLRequest {
+        val request = YoutubeDLRequest(url)
+        request.addOption("--newline")
+        request.addOption("--progress")
+        request.addOption("--no-playlist")
+        request.addOption("--no-mtime")
+        request.addOption("--no-warnings")
+        request.addOption("--no-cache-dir")
+        request.addOption("--force-ipv4")
+        request.addOption("--socket-timeout", "20")
+        request.addOption("--retries", "3")
+        request.addOption("--fragment-retries", "3")
+
+        if (!playerClient.isNullOrBlank()) {
+            request.addOption("--extractor-args", "youtube:player_client=$playerClient")
+        }
+
+        request.addOption("-o", "${outDir.absolutePath}/%(title).80s.%(ext)s")
+
+        if (mode == "audio") {
+            request.addOption("-x")
+            request.addOption("--audio-format", "mp3")
+            request.addOption("--audio-quality", "${audioBitrate}K")
+        } else {
+            val formatSelector = when {
+                forceSingleStream && quality != "best" ->
+                    "best[height<=${quality}]/best"
+                forceSingleStream ->
+                    "best"
+                quality == "best" ->
+                    "bestvideo+bestaudio/best"
+                else ->
+                    "bestvideo[height<=${quality}]+bestaudio/best[height<=${quality}]/best"
+            }
+            request.addOption("-f", formatSelector)
+            if (quality != "best" && !forceSingleStream) {
+                request.addOption("-S", "res:${quality},ext:mp4:m4a")
+            }
+            request.addOption("--merge-output-format", "mp4")
+        }
+
+        return request
+    }
+
     private fun startDownload(
         url: String,
         mode: String,
@@ -501,104 +847,207 @@ class MainActivity : FlutterActivity() {
         audioBitrate: String,
         result: MethodChannel.Result
     ) {
+        downloadCancelledByUser = false
+        val modeLabel = if (mode == "audio") {
+            "Audio (MP3)"
+        } else {
+            val qLabel = if (quality == "2160") "4K" else "${quality}p"
+            "Video ($qLabel)"
+        }
+
+        startDownloadNotification(
+            title = "Favorite Downloader • $modeLabel",
+            text = "Fetching stream link..."
+        )
+
         executor.execute {
             try {
                 val outDir = getOutputDirectory()
                 val beforeFiles = outDir.listFiles()?.map { it.absolutePath }?.toSet() ?: emptySet()
-
-                val request = YoutubeDLRequest(url)
-                request.addOption("--newline")
-                request.addOption("--progress")
-                request.addOption("--no-playlist")
-                request.addOption("--no-mtime")
-                request.addOption("--no-warnings")
-                request.addOption("--force-ipv4")
-                request.addOption("--socket-timeout", "15")
-                request.addOption("--concurrent-fragments", "4")
-
-                // Speed up YouTube link extraction by preferring mobile clients (avoids slow JS decryption)
                 val lowerUrl = url.lowercase()
-                if (lowerUrl.contains("youtube.com") || lowerUrl.contains("youtu.be")) {
-                    request.addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
-                }
+                val isYouTube = lowerUrl.contains("youtube.com") || lowerUrl.contains("youtu.be")
 
-                request.addOption("-o", "${outDir.absolutePath}/%(title).80s.%(ext)s")
-
-                if (mode == "audio") {
-                    request.addOption("-x")
-                    request.addOption("--audio-format", "mp3")
-                    request.addOption("--audio-quality", "${audioBitrate}K")
+                // Automatic 3-step YouTube Video 403 recovery
+                val attempts = if (isYouTube && mode == "video") {
+                    listOf(
+                        Triple<String?, Boolean, String>(null, false, "Connecting..."),
+                        Triple<String?, Boolean, String>("tv,ios,mweb", false, "Switching stream client..."),
+                        Triple<String?, Boolean, String>("tv,android_vr", true, "Switching to direct video stream...")
+                    )
                 } else {
-                    val formatSelector = if (quality == "best") {
-                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
-                    } else {
-                        "bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${quality}]+bestaudio/best[height<=${quality}]/best"
-                    }
-                    request.addOption("-f", formatSelector)
-                    request.addOption("--merge-output-format", "mp4")
+                    listOf(Triple<String?, Boolean, String>(null, false, "Connecting..."))
                 }
-
-                val processId = "dl_${System.currentTimeMillis()}"
-                currentProcessId = processId
 
                 var lastDetectedFile: String? = null
+                var lastError: Throwable? = null
+                var succeeded = false
 
-                YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
-                    val trimmed = line.trim()
+                for ((index, attempt) in attempts.withIndex()) {
+                    if (downloadCancelledByUser) break
 
-                    when {
-                        trimmed.startsWith("[Merger] Merging formats into \"") -> {
-                            lastDetectedFile = trimmed
-                                .removePrefix("[Merger] Merging formats into \"")
-                                .removeSuffix("\"")
-                        }
-                        trimmed.startsWith("[ExtractAudio] Destination: ") -> {
-                            lastDetectedFile = trimmed.removePrefix("[ExtractAudio] Destination: ").trim()
-                        }
-                        trimmed.startsWith("[download] Destination: ") -> {
-                            lastDetectedFile = trimmed.removePrefix("[download] Destination: ").trim()
-                        }
-                        trimmed.contains("has already been downloaded") && trimmed.startsWith("[download] ") -> {
-                            lastDetectedFile = trimmed
-                                .removePrefix("[download] ")
-                                .substringBefore(" has already been downloaded")
-                                .trim()
-                        }
-                    }
-
-                    val parsedPct = pctRegex.find(trimmed)?.groupValues?.get(1)?.toDoubleOrNull()
-                    val finalPct = when {
-                        progress >= 0f -> progress.toDouble()
-                        parsedPct != null -> parsedPct
-                        else -> -1.0
-                    }
-
-                    val speed = speedRegex.find(trimmed)?.groupValues?.get(1) ?: ""
-                    val totalSize = sizeRegex.find(trimmed)?.groupValues?.get(1) ?: ""
-                    val etaStr = etaRegex.find(trimmed)?.groupValues?.get(1) ?: ""
-
-                    val phase = when {
-                        trimmed.startsWith("[Merger]") ||
-                            trimmed.startsWith("[ExtractAudio]") ||
-                            trimmed.startsWith("[Fixup") ||
-                            trimmed.startsWith("[VideoRemuxer]") -> "processing"
-                        finalPct >= 0.0 || speed.isNotEmpty() -> "downloading"
-                        else -> "fetching"
-                    }
-
-                    runOnUiThread {
-                        downloadEventSink?.success(
-                            mapOf(
-                                "progress" to finalPct,
-                                "eta" to eta,
-                                "etaText" to etaStr,
-                                "speed" to speed,
-                                "totalSize" to totalSize,
-                                "phase" to phase,
-                                "line" to trimmed
-                            )
+                    if (index > 0) {
+                        updateDownloadNotification(
+                            title = "Favorite Downloader • $modeLabel",
+                            text = attempt.third,
+                            progress = 0,
+                            indeterminate = true,
+                            force = true
                         )
+                        runOnUiThread {
+                            downloadEventSink?.success(
+                                mapOf(
+                                    "progress" to 0.0,
+                                    "eta" to -1,
+                                    "etaText" to "",
+                                    "speed" to "",
+                                    "totalSize" to "",
+                                    "phase" to "fetching",
+                                    "line" to attempt.third
+                                )
+                            )
+                        }
                     }
+
+                    val request = buildDownloadRequest(
+                        url = url,
+                        outDir = outDir,
+                        mode = mode,
+                        quality = quality,
+                        audioBitrate = audioBitrate,
+                        playerClient = attempt.first,
+                        forceSingleStream = attempt.second
+                    )
+
+                    val processId = "dl_${System.currentTimeMillis()}_$index"
+                    currentProcessId = processId
+
+                    try {
+                        YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                            val trimmed = line.trim()
+
+                            when {
+                                trimmed.startsWith("[Merger] Merging formats into \"") -> {
+                                    lastDetectedFile = trimmed
+                                        .removePrefix("[Merger] Merging formats into \"")
+                                        .removeSuffix("\"")
+                                }
+                                trimmed.startsWith("[ExtractAudio] Destination: ") -> {
+                                    lastDetectedFile = trimmed.removePrefix("[ExtractAudio] Destination: ").trim()
+                                }
+                                trimmed.startsWith("[download] Destination: ") -> {
+                                    lastDetectedFile = trimmed.removePrefix("[download] Destination: ").trim()
+                                }
+                                trimmed.contains("has already been downloaded") && trimmed.startsWith("[download] ") -> {
+                                    lastDetectedFile = trimmed
+                                        .removePrefix("[download] ")
+                                        .substringBefore(" has already been downloaded")
+                                        .trim()
+                                }
+                            }
+
+                            val parsedPct = pctRegex.find(trimmed)?.groupValues?.get(1)?.toDoubleOrNull()
+                            val finalPct = when {
+                                progress >= 0f -> progress.toDouble()
+                                parsedPct != null -> parsedPct
+                                else -> -1.0
+                            }
+
+                            val speed = speedRegex.find(trimmed)?.groupValues?.get(1) ?: ""
+                            val totalSize = sizeRegex.find(trimmed)?.groupValues?.get(1) ?: ""
+                            val etaStr = etaRegex.find(trimmed)?.groupValues?.get(1) ?: ""
+
+                            val phase = when {
+                                trimmed.startsWith("[Merger]") ||
+                                    trimmed.startsWith("[ExtractAudio]") ||
+                                    trimmed.startsWith("[Fixup") ||
+                                    trimmed.startsWith("[VideoRemuxer]") -> "processing"
+                                finalPct >= 0.0 || speed.isNotEmpty() -> "downloading"
+                                else -> "fetching"
+                            }
+
+                            if (!downloadCancelledByUser) {
+                                when (phase) {
+                                    "processing" -> {
+                                        updateDownloadNotification(
+                                            title = "Favorite Downloader • Finalizing",
+                                            text = "Merging & saving file...",
+                                            progress = 100,
+                                            indeterminate = true,
+                                            force = true
+                                        )
+                                    }
+                                    "downloading" -> {
+                                        val pctClamped = finalPct.coerceIn(0.0, 100.0)
+                                        val remClamped = (100.0 - pctClamped).coerceIn(0.0, 100.0)
+                                        val parts = mutableListOf<String>()
+                                        parts.add(
+                                            String.format(
+                                                Locale.US,
+                                                "Done: %.1f%% | Left: %.1f%%",
+                                                pctClamped,
+                                                remClamped
+                                            )
+                                        )
+                                        if (speed.isNotEmpty()) parts.add("Speed: $speed")
+                                        if (totalSize.isNotEmpty()) parts.add("Size: $totalSize")
+                                        if (etaStr.isNotEmpty()) parts.add("ETA: $etaStr")
+                                        val notifTitle = String.format(
+                                            Locale.US,
+                                            "Downloading %s (%.1f%%)",
+                                            modeLabel,
+                                            pctClamped
+                                        )
+                                        updateDownloadNotification(
+                                            title = notifTitle,
+                                            text = parts.joinToString(" • "),
+                                            progress = pctClamped.toInt(),
+                                            indeterminate = false
+                                        )
+                                    }
+                                }
+                            }
+
+                            runOnUiThread {
+                                downloadEventSink?.success(
+                                    mapOf(
+                                        "progress" to finalPct,
+                                        "eta" to eta,
+                                        "etaText" to etaStr,
+                                        "speed" to speed,
+                                        "totalSize" to totalSize,
+                                        "phase" to phase,
+                                        "line" to trimmed
+                                    )
+                                )
+                            }
+                        }
+
+                        succeeded = true
+                        break
+                    } catch (e: Throwable) {
+                        lastError = e
+                        val errMsg = (e.localizedMessage ?: e.toString()).lowercase()
+                        val is403 = errMsg.contains("403") || errMsg.contains("forbidden")
+                        val isCanceled = downloadCancelledByUser ||
+                            errMsg.contains("canceled") ||
+                            errMsg.contains("destroyed") ||
+                            errMsg.contains("interrupt")
+                        if (isCanceled || !is403 || index == attempts.lastIndex) {
+                            throw e
+                        }
+                    }
+                }
+
+                if (downloadCancelledByUser) {
+                    stopDownloadNotification()
+                    runOnUiThread {
+                        result.error("CANCELLED", "Download cancelled", null)
+                    }
+                    return@execute
+                }
+
+                if (!succeeded && lastError != null) {
+                    throw lastError
                 }
 
                 val savedPath = when {
@@ -625,8 +1074,24 @@ class MainActivity : FlutterActivity() {
                     )
                 }
 
+                val savedName = File(savedPath).name.ifEmpty { "Media file" }
+                finishDownloadNotification(
+                    title = "Download Complete (100%)",
+                    text = savedName,
+                    success = true
+                )
+
                 runOnUiThread { result.success(savedPath) }
             } catch (e: Throwable) {
+                if (downloadCancelledByUser) {
+                    stopDownloadNotification()
+                } else {
+                    finishDownloadNotification(
+                        title = "Download Failed",
+                        text = e.localizedMessage?.take(120) ?: "Could not download file",
+                        success = false
+                    )
+                }
                 runOnUiThread {
                     result.error(
                         "DOWNLOAD_ERROR",
@@ -655,7 +1120,6 @@ class MainActivity : FlutterActivity() {
         libDirs.add(applicationInfo.nativeLibraryDir)
 
         val packagesRoot = File(noBackupFilesDir, "youtubedl-android/packages")
-        // Explicitly include ffmpeg and python lib folders (libc++_shared.so lives inside python/usr/lib!)
         val explicitDirs = listOf(
             File(packagesRoot, "ffmpeg/usr/lib"),
             File(packagesRoot, "python/usr/lib"),
@@ -667,7 +1131,6 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // Also dynamically scan all package subfolders containing .so files so no dependency is ever missed
         if (packagesRoot.isDirectory) {
             packagesRoot.walkTopDown().maxDepth(5).forEach { f ->
                 if (f.isFile && (f.name.endsWith(".so") || f.name.contains(".so."))) {
