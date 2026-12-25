@@ -1,6 +1,7 @@
 package com.favorite.favorite_downloader
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.MediaPlayer
@@ -27,6 +28,7 @@ class MainActivity : FlutterActivity() {
     private val METHOD_CHANNEL = "com.favorite.downloader/methods"
     private val PROGRESS_CHANNEL = "com.favorite.downloader/progress"
     private val AUDIO_PROGRESS_CHANNEL = "com.favorite.downloader/audio_progress"
+    private val PREFS_NAME = "favorite_downloader_prefs"
 
     private val executor = Executors.newCachedThreadPool()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -39,6 +41,11 @@ class MainActivity : FlutterActivity() {
     private var mediaPlayer: MediaPlayer? = null
     private var previewEndMs: Int? = null
     private var isAudioPolling = false
+
+    private val pctRegex = Regex("(\\d+(?:\\.\\d+)?)%")
+    private val sizeRegex = Regex("of\\s+~?\\s*([0-9.]+[KMGTP]?i?B)")
+    private val speedRegex = Regex("at\\s+([0-9.]+[KMGTP]?i?B/s)")
+    private val etaRegex = Regex("ETA\\s+([0-9:]+)")
 
     private val audioPollRunnable = object : Runnable {
         override fun run() {
@@ -77,7 +84,7 @@ class MainActivity : FlutterActivity() {
             )
 
             if (playing && isAudioPolling) {
-                mainHandler.postDelayed(this, 120)
+                mainHandler.postDelayed(this, 100)
             } else {
                 isAudioPolling = false
             }
@@ -112,6 +119,18 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "getLanguage" -> {
+                        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        result.success(prefs.getString("lang", "en") ?: "en")
+                    }
+
+                    "setLanguage" -> {
+                        val lang = call.argument<String>("lang") ?: "en"
+                        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                        prefs.edit().putString("lang", lang).apply()
+                        result.success(true)
+                    }
+
                     "hasStoragePermission" -> {
                         result.success(hasPublicStorageAccess())
                     }
@@ -142,7 +161,9 @@ class MainActivity : FlutterActivity() {
                     "download" -> {
                         val url = call.argument<String>("url") ?: ""
                         val mode = call.argument<String>("mode") ?: "video"
-                        startDownload(url, mode, result)
+                        val quality = call.argument<String>("quality") ?: "1080"
+                        val audioBitrate = call.argument<String>("audioBitrate") ?: "192"
+                        startDownload(url, mode, quality, audioBitrate, result)
                     }
 
                     "cancelDownload" -> {
@@ -161,7 +182,13 @@ class MainActivity : FlutterActivity() {
                                 .listFiles()
                                 ?.filter { it.isFile }
                                 ?.sortedByDescending { it.lastModified() }
-                                ?.map { mapOf("name" to it.name, "path" to it.absolutePath) }
+                                ?.map {
+                                    mapOf(
+                                        "name" to it.name,
+                                        "path" to it.absolutePath,
+                                        "size" to formatFileSize(it.length())
+                                    )
+                                }
                                 ?: emptyList()
                             result.success(files)
                         } catch (_: Throwable) {
@@ -239,6 +266,16 @@ class MainActivity : FlutterActivity() {
             mediaPlayer = null
         }
         super.onDestroy()
+    }
+
+    private fun formatFileSize(bytes: Long): String {
+        if (bytes < 1024) return "$bytes B"
+        val kb = bytes / 1024.0
+        if (kb < 1024) return String.format("%.1f KB", kb)
+        val mb = kb / 1024.0
+        if (mb < 1024) return String.format("%.1f MB", mb)
+        val gb = mb / 1024.0
+        return String.format("%.2f GB", gb)
     }
 
     private fun hasPublicStorageAccess(): Boolean {
@@ -457,47 +494,120 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun startDownload(url: String, mode: String, result: MethodChannel.Result) {
+    private fun startDownload(
+        url: String,
+        mode: String,
+        quality: String,
+        audioBitrate: String,
+        result: MethodChannel.Result
+    ) {
         executor.execute {
             try {
                 val outDir = getOutputDirectory()
+                val beforeFiles = outDir.listFiles()?.map { it.absolutePath }?.toSet() ?: emptySet()
+
                 val request = YoutubeDLRequest(url)
+                // CRITICAL: --newline and --progress ensure live real-time % and speed updates!
+                // Never use --print here because --print implicitly enables --quiet and hides progress!
+                request.addOption("--newline")
+                request.addOption("--progress")
+                request.addOption("--no-playlist")
                 request.addOption("--no-mtime")
-                request.addOption("--print", "after_move:filepath")
+                request.addOption("--force-ipv4")
+                request.addOption("--concurrent-fragments", "4")
                 request.addOption("-o", "${outDir.absolutePath}/%(title).80s.%(ext)s")
 
                 if (mode == "audio") {
                     request.addOption("-x")
                     request.addOption("--audio-format", "mp3")
-                    request.addOption("--audio-quality", "0")
+                    request.addOption("--audio-quality", "${audioBitrate}K")
                 } else {
-                    request.addOption(
-                        "-f",
-                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
-                    )
+                    val formatSelector = if (quality == "best") {
+                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                    } else {
+                        "bestvideo[height<=${quality}][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=${quality}]+bestaudio/best[height<=${quality}]/best"
+                    }
+                    request.addOption("-f", formatSelector)
                     request.addOption("--merge-output-format", "mp4")
                 }
 
                 val processId = "dl_${System.currentTimeMillis()}"
                 currentProcessId = processId
 
-                val response = YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                var lastDetectedFile: String? = null
+
+                YoutubeDL.getInstance().execute(request, processId) { progress, eta, line ->
+                    val trimmed = line.trim()
+
+                    when {
+                        trimmed.startsWith("[Merger] Merging formats into \"") -> {
+                            lastDetectedFile = trimmed
+                                .removePrefix("[Merger] Merging formats into \"")
+                                .removeSuffix("\"")
+                        }
+                        trimmed.startsWith("[ExtractAudio] Destination: ") -> {
+                            lastDetectedFile = trimmed.removePrefix("[ExtractAudio] Destination: ").trim()
+                        }
+                        trimmed.startsWith("[download] Destination: ") -> {
+                            lastDetectedFile = trimmed.removePrefix("[download] Destination: ").trim()
+                        }
+                        trimmed.contains("has already been downloaded") && trimmed.startsWith("[download] ") -> {
+                            lastDetectedFile = trimmed
+                                .removePrefix("[download] ")
+                                .substringBefore(" has already been downloaded")
+                                .trim()
+                        }
+                    }
+
+                    val parsedPct = pctRegex.find(trimmed)?.groupValues?.get(1)?.toDoubleOrNull()
+                    val finalPct = when {
+                        progress >= 0f -> progress.toDouble()
+                        parsedPct != null -> parsedPct
+                        else -> -1.0
+                    }
+
+                    val speed = speedRegex.find(trimmed)?.groupValues?.get(1) ?: ""
+                    val totalSize = sizeRegex.find(trimmed)?.groupValues?.get(1) ?: ""
+                    val etaStr = etaRegex.find(trimmed)?.groupValues?.get(1) ?: ""
+
+                    val phase = when {
+                        trimmed.startsWith("[Merger]") ||
+                            trimmed.startsWith("[ExtractAudio]") ||
+                            trimmed.startsWith("[Fixup") ||
+                            trimmed.startsWith("[VideoRemuxer]") -> "processing"
+                        finalPct >= 0.0 || speed.isNotEmpty() -> "downloading"
+                        else -> "fetching"
+                    }
+
                     runOnUiThread {
                         downloadEventSink?.success(
                             mapOf(
-                                "progress" to progress.toDouble(),
+                                "progress" to finalPct,
                                 "eta" to eta,
-                                "line" to line
+                                "etaText" to etaStr,
+                                "speed" to speed,
+                                "totalSize" to totalSize,
+                                "phase" to phase,
+                                "line" to trimmed
                             )
                         )
                     }
                 }
 
-                val savedPath = response.out
-                    .trim()
-                    .lines()
-                    .lastOrNull { it.trim().startsWith("/") }
-                    ?.trim() ?: outDir.absolutePath
+                val savedPath = when {
+                    lastDetectedFile != null && File(lastDetectedFile!!).isFile -> lastDetectedFile!!
+                    else -> {
+                        val newestNew = outDir.listFiles()
+                            ?.filter { it.isFile && !beforeFiles.contains(it.absolutePath) }
+                            ?.maxByOrNull { it.lastModified() }
+                        newestNew?.absolutePath
+                            ?: outDir.listFiles()
+                                ?.filter { it.isFile }
+                                ?.maxByOrNull { it.lastModified() }
+                                ?.absolutePath
+                            ?: outDir.absolutePath
+                    }
+                }
 
                 if (File(savedPath).isFile) {
                     MediaScannerConnection.scanFile(
