@@ -62,7 +62,7 @@ class MainActivity : FlutterActivity() {
                             playing = false
                             previewEndMs = null
                         }
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         playing = false
                     }
                 }
@@ -112,6 +112,10 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, METHOD_CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "hasStoragePermission" -> {
+                        result.success(hasPublicStorageAccess())
+                    }
+
                     "requestPermission" -> {
                         requestStoragePermission()
                         result.success(true)
@@ -123,9 +127,13 @@ class MainActivity : FlutterActivity() {
                                 YoutubeDL.getInstance().init(applicationContext)
                                 FFmpeg.getInstance().init(applicationContext)
                                 runOnUiThread { result.success(true) }
-                            } catch (e: Exception) {
+                            } catch (e: Throwable) {
                                 runOnUiThread {
-                                    result.error("INIT_ERROR", e.localizedMessage, null)
+                                    result.error(
+                                        "INIT_ERROR",
+                                        "${e.javaClass.simpleName}: ${e.localizedMessage ?: e.toString()}",
+                                        null
+                                    )
                                 }
                             }
                         }
@@ -138,20 +146,27 @@ class MainActivity : FlutterActivity() {
                     }
 
                     "cancelDownload" -> {
-                        currentProcessId?.let {
-                            YoutubeDL.getInstance().destroyProcessById(it)
+                        try {
+                            currentProcessId?.let {
+                                YoutubeDL.getInstance().destroyProcessById(it)
+                            }
+                        } catch (_: Throwable) {
                         }
                         result.success(true)
                     }
 
                     "listFiles" -> {
-                        val files = getOutputDirectory()
-                            .listFiles()
-                            ?.filter { it.isFile }
-                            ?.sortedByDescending { it.lastModified() }
-                            ?.map { mapOf("name" to it.name, "path" to it.absolutePath) }
-                            ?: emptyList()
-                        result.success(files)
+                        try {
+                            val files = getOutputDirectory()
+                                .listFiles()
+                                ?.filter { it.isFile }
+                                ?.sortedByDescending { it.lastModified() }
+                                ?.map { mapOf("name" to it.name, "path" to it.absolutePath) }
+                                ?: emptyList()
+                            result.success(files)
+                        } catch (_: Throwable) {
+                            result.success(emptyList<Map<String, String>>())
+                        }
                     }
 
                     "audioLoad" -> {
@@ -196,9 +211,13 @@ class MainActivity : FlutterActivity() {
                                 val status = YoutubeDL.getInstance()
                                     .updateYoutubeDL(applicationContext)
                                 runOnUiThread { result.success(status?.name ?: "DONE") }
-                            } catch (e: Exception) {
+                            } catch (e: Throwable) {
                                 runOnUiThread {
-                                    result.error("UPDATE_ERROR", e.localizedMessage, null)
+                                    result.error(
+                                        "UPDATE_ERROR",
+                                        "${e.javaClass.simpleName}: ${e.localizedMessage ?: e.toString()}",
+                                        null
+                                    )
                                 }
                             }
                         }
@@ -215,11 +234,71 @@ class MainActivity : FlutterActivity() {
         synchronized(audioLock) {
             try {
                 mediaPlayer?.release()
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
             mediaPlayer = null
         }
         super.onDestroy()
+    }
+
+    private fun hasPublicStorageAccess(): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun requestStoragePermission() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!Environment.isExternalStorageManager()) {
+                    try {
+                        val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                        intent.data = Uri.parse("package:$packageName")
+                        startActivity(intent)
+                    } catch (_: Throwable) {
+                        try {
+                            val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+                            startActivity(intent)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            } else {
+                val perms = arrayOf(
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                )
+                if (ContextCompat.checkSelfPermission(
+                        this,
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    ) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    ActivityCompat.requestPermissions(this, perms, 101)
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun getOutputDirectory(): File {
+        val baseDir = if (hasPublicStorageAccess()) {
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        } else {
+            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
+        }
+
+        val appDir = File(baseDir, "FavoriteDownloader")
+        if (!appDir.exists()) appDir.mkdirs()
+        return appDir
     }
 
     private fun loadAudio(path: String, result: MethodChannel.Result) {
@@ -232,11 +311,11 @@ class MainActivity : FlutterActivity() {
                 synchronized(audioLock) {
                     try {
                         mediaPlayer?.stop()
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                     }
                     try {
                         mediaPlayer?.release()
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                     }
                     mediaPlayer = null
                     previewEndMs = null
@@ -270,30 +349,37 @@ class MainActivity : FlutterActivity() {
                     )
                     result.success(duration)
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runOnUiThread {
-                    result.error("AUDIO_LOAD_ERROR", e.localizedMessage ?: "Failed to load audio", null)
+                    result.error(
+                        "AUDIO_LOAD_ERROR",
+                        "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Failed to load audio"}",
+                        null
+                    )
                 }
             }
         }
     }
 
     private fun playAudio(fromMs: Int?, endMs: Int?) {
-        synchronized(audioLock) {
-            val mp = mediaPlayer ?: return
-            previewEndMs = endMs
-            if (fromMs != null) {
-                val safePos = fromMs.coerceIn(0, mp.duration.coerceAtLeast(0))
-                mp.seekTo(safePos)
+        try {
+            synchronized(audioLock) {
+                val mp = mediaPlayer ?: return
+                previewEndMs = endMs
+                if (fromMs != null) {
+                    val safePos = fromMs.coerceIn(0, mp.duration.coerceAtLeast(0))
+                    mp.seekTo(safePos)
+                }
+                if (!mp.isPlaying) {
+                    mp.start()
+                }
             }
-            if (!mp.isPlaying) {
-                mp.start()
+            if (!isAudioPolling) {
+                isAudioPolling = true
+                mainHandler.removeCallbacks(audioPollRunnable)
+                mainHandler.post(audioPollRunnable)
             }
-        }
-        if (!isAudioPolling) {
-            isAudioPolling = true
-            mainHandler.removeCallbacks(audioPollRunnable)
-            mainHandler.post(audioPollRunnable)
+        } catch (_: Throwable) {
         }
     }
 
@@ -302,108 +388,73 @@ class MainActivity : FlutterActivity() {
         mainHandler.removeCallbacks(audioPollRunnable)
         var pos = 0
         var dur = 0
-        synchronized(audioLock) {
-            val mp = mediaPlayer ?: return
-            previewEndMs = null
-            if (mp.isPlaying) {
-                mp.pause()
+        try {
+            synchronized(audioLock) {
+                val mp = mediaPlayer ?: return
+                previewEndMs = null
+                if (mp.isPlaying) {
+                    mp.pause()
+                }
+                pos = mp.currentPosition
+                dur = mp.duration
             }
-            pos = mp.currentPosition
-            dur = mp.duration
-        }
-        audioEventSink?.success(
-            mapOf(
-                "position" to pos,
-                "duration" to dur,
-                "isPlaying" to false
+            audioEventSink?.success(
+                mapOf(
+                    "position" to pos,
+                    "duration" to dur,
+                    "isPlaying" to false
+                )
             )
-        )
+        } catch (_: Throwable) {
+        }
     }
 
     private fun stopAudio() {
         isAudioPolling = false
         mainHandler.removeCallbacks(audioPollRunnable)
         var dur = 0
-        synchronized(audioLock) {
-            val mp = mediaPlayer ?: return
-            previewEndMs = null
-            if (mp.isPlaying) {
-                mp.pause()
+        try {
+            synchronized(audioLock) {
+                val mp = mediaPlayer ?: return
+                previewEndMs = null
+                if (mp.isPlaying) {
+                    mp.pause()
+                }
+                mp.seekTo(0)
+                dur = mp.duration
             }
-            mp.seekTo(0)
-            dur = mp.duration
-        }
-        audioEventSink?.success(
-            mapOf(
-                "position" to 0,
-                "duration" to dur,
-                "isPlaying" to false
+            audioEventSink?.success(
+                mapOf(
+                    "position" to 0,
+                    "duration" to dur,
+                    "isPlaying" to false
+                )
             )
-        )
+        } catch (_: Throwable) {
+        }
     }
 
     private fun seekAudio(positionMs: Int) {
         var pos = 0
         var dur = 0
         var playing = false
-        synchronized(audioLock) {
-            val mp = mediaPlayer ?: return
-            dur = mp.duration
-            pos = positionMs.coerceIn(0, dur.coerceAtLeast(0))
-            mp.seekTo(pos)
-            playing = mp.isPlaying
-        }
-        audioEventSink?.success(
-            mapOf(
-                "position" to pos,
-                "duration" to dur,
-                "isPlaying" to playing
-            )
-        )
-    }
-
-    private fun requestStoragePermission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                try {
-                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                    intent.data = Uri.parse("package:$packageName")
-                    startActivity(intent)
-                } catch (_: Exception) {
-                    val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
-                    startActivity(intent)
-                }
+        try {
+            synchronized(audioLock) {
+                val mp = mediaPlayer ?: return
+                dur = mp.duration
+                pos = positionMs.coerceIn(0, dur.coerceAtLeast(0))
+                mp.seekTo(pos)
+                playing = mp.isPlaying
             }
-        } else {
-            val perms = arrayOf(
-                Manifest.permission.READ_EXTERNAL_STORAGE,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            audioEventSink?.success(
+                mapOf(
+                    "position" to pos,
+                    "duration" to dur,
+                    "isPlaying" to playing
+                )
             )
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != PackageManager.PERMISSION_GRANTED
-            ) {
-                ActivityCompat.requestPermissions(this, perms, 101)
-            }
+        } catch (_: Throwable) {
         }
-    }
-
-    private fun getOutputDirectory(): File {
-        val canUsePublic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Environment.isExternalStorageManager()
-        } else {
-            ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
-                PackageManager.PERMISSION_GRANTED
-        }
-
-        val baseDir = if (canUsePublic) {
-            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        } else {
-            getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: filesDir
-        }
-
-        val appDir = File(baseDir, "FavoriteDownloader")
-        if (!appDir.exists()) appDir.mkdirs()
-        return appDir
     }
 
     private fun startDownload(url: String, mode: String, result: MethodChannel.Result) {
@@ -458,9 +509,13 @@ class MainActivity : FlutterActivity() {
                 }
 
                 runOnUiThread { result.success(savedPath) }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runOnUiThread {
-                    result.error("DOWNLOAD_ERROR", e.localizedMessage ?: "Download failed", null)
+                    result.error(
+                        "DOWNLOAD_ERROR",
+                        "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Download failed"}",
+                        null
+                    )
                 }
             } finally {
                 currentProcessId = null
@@ -529,9 +584,13 @@ class MainActivity : FlutterActivity() {
                         result.error("FFMPEG_ERROR", "Exit $exitCode: ${logs.takeLast(250)}", null)
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 runOnUiThread {
-                    result.error("CUT_ERROR", e.localizedMessage ?: "Cut failed", null)
+                    result.error(
+                        "CUT_ERROR",
+                        "${e.javaClass.simpleName}: ${e.localizedMessage ?: "Cut failed"}",
+                        null
+                    )
                 }
             }
         }
