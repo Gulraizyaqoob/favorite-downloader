@@ -31,6 +31,10 @@ class FavoriteDownloaderApp extends StatelessWidget {
           surface: Color(0xFF111827),
           error: Color(0xFFFF5A79),
         ),
+        snackBarTheme: const SnackBarThemeData(
+          backgroundColor: Color(0xFF1F2937),
+          contentTextStyle: TextStyle(color: Colors.white, fontSize: 13.5),
+        ),
         fontFamily: 'Roboto',
       ),
       home: const HomeScreen(),
@@ -152,6 +156,9 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (_) {}
 
     await _checkStoragePermission();
+    try {
+      await _methodChannel.invokeMethod('requestNotificationPermission');
+    } catch (_) {}
     try {
       await _methodChannel.invokeMethod('initEngine');
       await _loadDownloadedFiles();
@@ -449,12 +456,24 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _showSnack(String msg) {
-    ScaffoldMessenger.of(context).showSnackBar(
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
       SnackBar(
-        content: Text(msg),
+        content: Text(
+          msg,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 13.5,
+            fontWeight: FontWeight.w500,
+          ),
+        ),
         behavior: SnackBarBehavior.floating,
         backgroundColor: const Color(0xFF1F2937),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: const BorderSide(color: Color(0xFF00E5B8), width: 1),
+        ),
       ),
     );
   }
