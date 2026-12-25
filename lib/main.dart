@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
   runApp(const FavoriteDownloaderApp());
 }
 
@@ -53,6 +54,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // Engine & Download State
   bool _engineReady = false;
+  bool _hasStoragePermission = true;
   bool _isDownloading = false;
   double _downloadProgress = 0.0;
   String _statusTitle = 'انجن لوڈ ہو رہا ہے (Python + yt-dlp + FFmpeg)...';
@@ -79,7 +81,9 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     _listenToDownloadProgress();
     _listenToAudioProgress();
-    _initBackend();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _initBackend();
+    });
   }
 
   @override
@@ -116,7 +120,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _statusDetail = line;
         }
       });
-    });
+    }, onError: (_) {});
   }
 
   void _listenToAudioProgress() {
@@ -134,7 +138,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _isPreviewingCut = false;
         }
       });
-    });
+    }, onError: (_) {});
   }
 
   String _formatEta(int seconds) {
@@ -182,9 +186,29 @@ class _HomeScreenState extends State<HomeScreen> {
     return null;
   }
 
-  Future<void> _initBackend() async {
+  Future<void> _checkStoragePermission() async {
+    try {
+      final bool granted =
+          await _methodChannel.invokeMethod('hasStoragePermission') == true;
+      if (!mounted) return;
+      setState(() {
+        _hasStoragePermission = granted;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _requestStoragePermission() async {
     try {
       await _methodChannel.invokeMethod('requestPermission');
+      await Future.delayed(const Duration(seconds: 1));
+      await _checkStoragePermission();
+      await _loadDownloadedFiles();
+    } catch (_) {}
+  }
+
+  Future<void> _initBackend() async {
+    await _checkStoragePermission();
+    try {
       await _methodChannel.invokeMethod('initEngine');
       await _loadDownloadedFiles();
       if (!mounted) return;
@@ -579,7 +603,6 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             child: Stack(
               children: [
-                // Subtle decorative waveform bars
                 Row(
                   mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                   children: List.generate(36, (i) {
@@ -596,7 +619,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     );
                   }),
                 ),
-                // Selected Cut Region Highlight
                 Positioned(
                   left: startFrac * width,
                   width: ((endFrac - startFrac) * width).clamp(2.0, width),
@@ -614,7 +636,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                   ),
                 ),
-                // Live Playhead Needle
                 Positioned(
                   left: (posFrac * width - 1.5).clamp(0.0, width - 3.0),
                   top: 0,
@@ -642,6 +663,14 @@ class _HomeScreenState extends State<HomeScreen> {
         centerTitle: true,
         backgroundColor: const Color(0xFF161D26),
         actions: [
+          IconButton(
+            tooltip: 'Storage Permission',
+            icon: Icon(
+              _hasStoragePermission ? Icons.folder_open : Icons.folder_off,
+              color: _hasStoragePermission ? Colors.tealAccent : Colors.amber,
+            ),
+            onPressed: _requestStoragePermission,
+          ),
           IconButton(
             tooltip: 'Update yt-dlp',
             icon: const Icon(Icons.system_update_alt),
@@ -686,6 +715,36 @@ class _HomeScreenState extends State<HomeScreen> {
                   ],
                 ),
               ),
+              if (!_hasStoragePermission) ...[
+                const SizedBox(height: 12),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Colors.amber.withAlpha(30),
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: Colors.amberAccent.withAlpha(120)),
+                  ),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'فائلیں سیدھا Download/FavoriteDownloader فولڈر میں سیو کرنے کے لیے اسٹوریج پرمیشن آن کریں۔',
+                          style: TextStyle(fontSize: 12, color: Colors.amberAccent),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      ElevatedButton(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.amber.shade700,
+                          foregroundColor: Colors.black,
+                        ),
+                        onPressed: _requestStoragePermission,
+                        child: const Text('Allow'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
               const SizedBox(height: 18),
 
               // URL Input Bar
@@ -808,10 +867,8 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Text(
+                    SelectableText(
                       _statusDetail,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
                       style:
                           const TextStyle(fontSize: 11, color: Colors.white60),
                     ),
@@ -860,7 +917,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     const SizedBox(height: 12),
 
-                    // File Dropdown
                     DropdownButtonFormField<String>(
                       isExpanded: true,
                       value: _selectedFilePath,
@@ -897,11 +953,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       ),
 
                     if (_audioLoaded && _durationMs > 0) ...[
-                      // Interactive Visual Timeline (Tap/Drag to Seek)
                       _buildVisualTimeline(),
                       const SizedBox(height: 6),
 
-                      // Live Time Info Row
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
@@ -923,7 +977,6 @@ class _HomeScreenState extends State<HomeScreen> {
                         ],
                       ),
 
-                      // RangeSlider for Start & End Trim Handles
                       RangeSlider(
                         values: RangeValues(
                           _startMs.toDouble().clamp(0, _durationMs.toDouble()),
@@ -951,7 +1004,6 @@ class _HomeScreenState extends State<HomeScreen> {
                         },
                       ),
 
-                      // Playback Controls Row
                       Row(
                         children: [
                           Expanded(
@@ -1001,7 +1053,6 @@ class _HomeScreenState extends State<HomeScreen> {
                       const SizedBox(height: 14),
                     ],
 
-                    // Manual Start & End Time Fine-Tuning
                     Row(
                       children: [
                         Expanded(
@@ -1039,7 +1090,6 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     const SizedBox(height: 12),
 
-                    // Output Name
                     TextField(
                       controller: _cutNameController,
                       decoration: InputDecoration(
@@ -1073,7 +1123,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     ),
                     if (_cutStatus.isNotEmpty) ...[
                       const SizedBox(height: 10),
-                      Text(
+                      SelectableText(
                         _cutStatus,
                         style: const TextStyle(
                             fontSize: 12, color: Colors.greenAccent),
