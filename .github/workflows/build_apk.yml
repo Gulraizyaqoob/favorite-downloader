@@ -123,6 +123,6 @@ jobs:
             gh release upload "$TAG" build/app/outputs/flutter-apk/*.apk --clobber
           else
             gh release create "$TAG" build/app/outputs/flutter-apk/*.apk \
-              --title "F Download v2.1 ($TAG)" \
-              --notes "Fixed FFmpeg libc++_shared.so cutter error, faster YouTube extraction, Play button UI fix"
+              --title "F Download v2.3 ($TAG)" \
+              --notes "Live Notification Bar Status (Background Foreground Service), White SnackBar Fix, YouTube Video 403 Fix, FFmpeg Cutter Fix"
           fi
