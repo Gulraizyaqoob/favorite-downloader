@@ -1,7 +1,7 @@
 name: favorite_downloader
-description: Favorite Downloader - Modern personal media downloader and FFmpeg audio/ringtone cutter.
+description: Favorite Downloader - Modern personal media downloader with background notification status and FFmpeg audio/ringtone cutter.
 publish_to: 'none'
-version: 2.1.0+4
+version: 2.3.0+6
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
