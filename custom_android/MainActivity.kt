@@ -507,14 +507,21 @@ class MainActivity : FlutterActivity() {
                 val beforeFiles = outDir.listFiles()?.map { it.absolutePath }?.toSet() ?: emptySet()
 
                 val request = YoutubeDLRequest(url)
-                // CRITICAL: --newline and --progress ensure live real-time % and speed updates!
-                // Never use --print here because --print implicitly enables --quiet and hides progress!
                 request.addOption("--newline")
                 request.addOption("--progress")
                 request.addOption("--no-playlist")
                 request.addOption("--no-mtime")
+                request.addOption("--no-warnings")
                 request.addOption("--force-ipv4")
+                request.addOption("--socket-timeout", "15")
                 request.addOption("--concurrent-fragments", "4")
+
+                // Speed up YouTube link extraction by preferring mobile clients (avoids slow JS decryption)
+                val lowerUrl = url.lowercase()
+                if (lowerUrl.contains("youtube.com") || lowerUrl.contains("youtu.be")) {
+                    request.addOption("--extractor-args", "youtube:player_client=android_vr,android,web")
+                }
+
                 request.addOption("-o", "${outDir.absolutePath}/%(title).80s.%(ext)s")
 
                 if (mode == "audio") {
@@ -643,6 +650,35 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
+    private fun buildNativeLibraryPath(): String {
+        val libDirs = LinkedHashSet<String>()
+        libDirs.add(applicationInfo.nativeLibraryDir)
+
+        val packagesRoot = File(noBackupFilesDir, "youtubedl-android/packages")
+        // Explicitly include ffmpeg and python lib folders (libc++_shared.so lives inside python/usr/lib!)
+        val explicitDirs = listOf(
+            File(packagesRoot, "ffmpeg/usr/lib"),
+            File(packagesRoot, "python/usr/lib"),
+            File(packagesRoot, "aria2c/usr/lib")
+        )
+        for (dir in explicitDirs) {
+            if (dir.isDirectory) {
+                libDirs.add(dir.absolutePath)
+            }
+        }
+
+        // Also dynamically scan all package subfolders containing .so files so no dependency is ever missed
+        if (packagesRoot.isDirectory) {
+            packagesRoot.walkTopDown().maxDepth(5).forEach { f ->
+                if (f.isFile && (f.name.endsWith(".so") || f.name.contains(".so."))) {
+                    f.parentFile?.absolutePath?.let { libDirs.add(it) }
+                }
+            }
+        }
+
+        return libDirs.joinToString(File.pathSeparator)
+    }
+
     private fun cutWithFfmpeg(
         inputPath: String,
         startTime: String,
@@ -672,9 +708,7 @@ class MainActivity : FlutterActivity() {
                 )
 
                 val env = pb.environment()
-                val nativeLib = applicationInfo.nativeLibraryDir
-                val pkgLib = File(noBackupFilesDir, "youtubedl-android/packages/ffmpeg/usr/lib").absolutePath
-                env["LD_LIBRARY_PATH"] = "$nativeLib:$pkgLib"
+                env["LD_LIBRARY_PATH"] = buildNativeLibraryPath()
                 pb.redirectErrorStream(true)
 
                 val process = pb.start()
@@ -691,7 +725,7 @@ class MainActivity : FlutterActivity() {
                     runOnUiThread { result.success(outFile.absolutePath) }
                 } else {
                     runOnUiThread {
-                        result.error("FFMPEG_ERROR", "Exit $exitCode: ${logs.takeLast(250)}", null)
+                        result.error("FFMPEG_ERROR", "Exit $exitCode: ${logs.takeLast(300)}", null)
                     }
                 }
             } catch (e: Throwable) {
