@@ -30,15 +30,24 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
+import org.schabi.newpipe.extractor.NewPipe
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.downloader.Downloader
+import org.schabi.newpipe.extractor.downloader.Request
+import org.schabi.newpipe.extractor.downloader.Response
+import org.schabi.newpipe.extractor.exceptions.ReCaptchaException
+import org.schabi.newpipe.extractor.stream.StreamInfo
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -51,7 +60,8 @@ data class NativeStreamItem(
     val contentLength: Long,
     val isVideo: Boolean,
     val isAudio: Boolean,
-    val isMuxed: Boolean
+    val isMuxed: Boolean,
+    val headers: Map<String, String> = emptyMap()
 )
 
 data class NativeYouTubeInfo(
@@ -60,9 +70,64 @@ data class NativeYouTubeInfo(
     val author: String,
     val durationSec: Long,
     val userAgent: String,
+    val sourceEngine: String,
     val streams: List<NativeStreamItem>,
     val fetchedAtMs: Long
 )
+
+class SimpleNewPipeDownloader : Downloader() {
+    companion object {
+        const val USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+    }
+
+    override fun execute(request: Request): Response {
+        val httpMethod = request.httpMethod()
+        val url = request.url()
+        val headers = request.headers()
+        val dataToSend = request.dataToSend()
+
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = httpMethod
+            connectTimeout = 10000
+            readTimeout = 15000
+            instanceFollowRedirects = true
+            setRequestProperty("User-Agent", USER_AGENT)
+            for ((key, values) in headers) {
+                if (values.isNotEmpty()) {
+                    setRequestProperty(key, values.joinToString(", "))
+                }
+            }
+        }
+
+        if (dataToSend != null && dataToSend.isNotEmpty()) {
+            conn.doOutput = true
+            conn.outputStream.use { it.write(dataToSend) }
+        }
+
+        val responseCode = conn.responseCode
+        if (responseCode == 429) {
+            conn.disconnect()
+            throw ReCaptchaException("reCaptcha Challenge requested", url)
+        }
+
+        val responseMessage = conn.responseMessage ?: ""
+        val stream = if (responseCode in 200..399) conn.inputStream else conn.errorStream
+        val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+
+        val responseHeaders = mutableMapOf<String, List<String>>()
+        for ((k, v) in conn.headerFields) {
+            if (k != null && v != null) {
+                responseHeaders[k] = v
+            }
+        }
+
+        val latestUrl = conn.url?.toString() ?: url
+        conn.disconnect()
+
+        return Response(responseCode, responseMessage, responseHeaders, body, latestUrl)
+    }
+}
 
 class DownloadNotificationService : Service() {
 
@@ -270,8 +335,12 @@ class MainActivity : FlutterActivity() {
     private var downloadCancelledByUser = false
     @Volatile
     private var lastNotifUpdateMs = 0L
+    @Volatile
+    private var newPipeInitialized = false
 
+    // Caches + in-flight background pre-fetch futures so pressing Download starts instantly!
     private val prefetchCache = ConcurrentHashMap<String, NativeYouTubeInfo>()
+    private val inFlightPrefetch = ConcurrentHashMap<String, CompletableFuture<NativeYouTubeInfo?>>()
 
     private var mediaPlayer: MediaPlayer? = null
     private var previewEndMs: Int? = null
@@ -281,6 +350,7 @@ class MainActivity : FlutterActivity() {
     private val sizeRegex = Regex("of\\s+~?\\s*([0-9.]+[KMGTP]?i?B)")
     private val speedRegex = Regex("at\\s+([0-9.]+[KMGTP]?i?B/s)")
     private val etaRegex = Regex("ETA\\s+([0-9:]+)")
+    private val resHeightRegex = Regex("(\\d+)p")
     private val ytIdRegex = Regex("(?:youtube\\.com/(?:watch\\?.*v=|shorts/|embed/|live/)|youtu\\.be/)([A-Za-z0-9_-]{11})")
 
     private val audioPollRunnable = object : Runnable {
@@ -330,6 +400,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         DownloadNotificationService.ensureChannels(applicationContext)
+        ensureNewPipeInitialized()
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, PROGRESS_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -385,6 +456,7 @@ class MainActivity : FlutterActivity() {
                     "initEngine" -> {
                         executor.execute {
                             try {
+                                ensureNewPipeInitialized()
                                 YoutubeDL.getInstance().init(applicationContext)
                                 FFmpeg.getInstance().init(applicationContext)
                                 runOnUiThread { result.success(true) }
@@ -409,7 +481,7 @@ class MainActivity : FlutterActivity() {
                                     runOnUiThread { result.success(null) }
                                     return@execute
                                 }
-                                val info = fetchNativeYouTubeInfo(videoId)
+                                val info = getOrStartPrefetch(url, videoId)
                                 if (info != null) {
                                     val availableHeights = info.streams
                                         .filter { it.isVideo && it.height > 0 }
@@ -422,6 +494,7 @@ class MainActivity : FlutterActivity() {
                                                 "title" to info.title,
                                                 "author" to info.author,
                                                 "durationSec" to info.durationSec,
+                                                "engine" to info.sourceEngine,
                                                 "heights" to availableHeights
                                             )
                                         )
@@ -540,87 +613,243 @@ class MainActivity : FlutterActivity() {
         isAudioPolling = false
         mainHandler.removeCallbacks(audioPollRunnable)
         synchronized(audioLock) {
-            try {
-                mediaPlayer?.release()
-            } catch (_: Throwable) {
-            }
+            try { mediaPlayer?.release() } catch (_: Throwable) {}
             mediaPlayer = null
         }
         super.onDestroy()
     }
 
-    // ==================== NATIVE FAST YOUTUBE EXTRACTOR (INNERTUBE) ====================
+    private fun ensureNewPipeInitialized() {
+        if (!newPipeInitialized) {
+            synchronized(this) {
+                if (!newPipeInitialized) {
+                    try {
+                        NewPipe.init(SimpleNewPipeDownloader())
+                        newPipeInitialized = true
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }
+    }
+
+    private fun getYtDlpCacheDir(): File {
+        val dir = File(cacheDir, "ytdlp_cache")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    // ==================== 3-TIER INSTANT PRE-FETCH PIPELINE ====================
+    // Tier 1: NewPipeExtractor (Pure Native Kotlin/Java, 1-2s, NO Python/QuickJS!)
+    // Tier 2: Direct YouTube InnerTube API (with proper headers, ~1s)
+    // Tier 3: Background yt-dlp --dump-single-json (with persistent --cache-dir!)
+    // Because this starts the moment URL is pasted, Start Download begins in <1-2s!
 
     private fun extractYouTubeVideoId(url: String): String? {
         return ytIdRegex.find(url)?.groupValues?.get(1)
     }
 
-    private fun fetchNativeYouTubeInfo(videoId: String, forceRefresh: Boolean = false): NativeYouTubeInfo? {
+    private fun getOrStartPrefetch(
+        url: String,
+        videoId: String,
+        forceRefresh: Boolean = false
+    ): NativeYouTubeInfo? {
         val now = System.currentTimeMillis()
         if (!forceRefresh) {
             val cached = prefetchCache[videoId]
             if (cached != null && (now - cached.fetchedAtMs) < 15 * 60 * 1000L) {
                 return cached
             }
+        } else {
+            prefetchCache.remove(videoId)
+            inFlightPrefetch.remove(videoId)
         }
 
+        val future = inFlightPrefetch.computeIfAbsent(videoId) {
+            CompletableFuture.supplyAsync({
+                resolveYouTubeStreamsFast(url, videoId)
+            }, executor)
+        }
+
+        return try {
+            val resolved = future.get(35, TimeUnit.SECONDS)
+            if (resolved != null) {
+                prefetchCache[videoId] = resolved
+            }
+            resolved
+        } catch (_: Throwable) {
+            null
+        } finally {
+            inFlightPrefetch.remove(videoId, future)
+        }
+    }
+
+    private fun resolveYouTubeStreamsFast(url: String, videoId: String): NativeYouTubeInfo? {
+        // Tier 1: NewPipeExtractor (Fastest native YouTube extractor — zero Python, zero QuickJS)
+        fetchViaNewPipe(videoId)?.let { return it }
+
+        // Tier 2: Direct InnerTube API with proper mobile client headers
+        fetchViaInnerTube(videoId)?.let { return it }
+
+        // Tier 3: Background yt-dlp JSON pre-resolve with persistent --cache-dir
+        // Resolves exact direct stream URLs while user is picking quality so download starts instantly!
+        fetchViaYtDlpJson(url, videoId)?.let { return it }
+
+        return null
+    }
+
+    private fun fetchViaNewPipe(videoId: String): NativeYouTubeInfo? {
+        return try {
+            ensureNewPipeInitialized()
+            val watchUrl = "https://www.youtube.com/watch?v=$videoId"
+            val info = StreamInfo.getInfo(ServiceList.YouTube, watchUrl)
+
+            val streams = mutableListOf<NativeStreamItem>()
+
+            // Adaptive Video-Only streams (supports up to 4K 2160p!)
+            for (v in info.videoOnlyStreams) {
+                if (!v.isUrl) continue
+                val streamUrl = v.content
+                if (streamUrl.isNullOrBlank()) continue
+                val height = resHeightRegex.find(v.resolution ?: "")
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val mime = v.format?.mimeType ?: "video/mp4"
+                streams.add(
+                    NativeStreamItem(
+                        url = streamUrl,
+                        mimeType = mime,
+                        height = height,
+                        bitrate = (height.toLong() * 1000L) + v.fps.toLong(),
+                        contentLength = 0L,
+                        isVideo = true,
+                        isAudio = false,
+                        isMuxed = false
+                    )
+                )
+            }
+
+            // Muxed Video+Audio streams (e.g. 360p / 720p direct)
+            for (v in info.videoStreams) {
+                if (!v.isUrl) continue
+                val streamUrl = v.content
+                if (streamUrl.isNullOrBlank()) continue
+                val height = resHeightRegex.find(v.resolution ?: "")
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                val mime = v.format?.mimeType ?: "video/mp4"
+                streams.add(
+                    NativeStreamItem(
+                        url = streamUrl,
+                        mimeType = mime,
+                        height = height,
+                        bitrate = (height.toLong() * 1000L) + v.fps.toLong(),
+                        contentLength = 0L,
+                        isVideo = true,
+                        isAudio = true,
+                        isMuxed = true
+                    )
+                )
+            }
+
+            // Audio-Only streams (M4A / WebM Opus)
+            for (a in info.audioStreams) {
+                if (!a.isUrl) continue
+                val streamUrl = a.content
+                if (streamUrl.isNullOrBlank()) continue
+                val mime = a.format?.mimeType ?: "audio/mp4"
+                streams.add(
+                    NativeStreamItem(
+                        url = streamUrl,
+                        mimeType = mime,
+                        height = 0,
+                        bitrate = a.averageBitrate.toLong(),
+                        contentLength = 0L,
+                        isVideo = false,
+                        isAudio = true,
+                        isMuxed = false
+                    )
+                )
+            }
+
+            if (streams.isEmpty()) return null
+
+            NativeYouTubeInfo(
+                videoId = videoId,
+                title = info.name?.takeIf { it.isNotBlank() } ?: "YouTube_$videoId",
+                author = info.uploaderName ?: "",
+                durationSec = info.duration.coerceAtLeast(0L),
+                userAgent = SimpleNewPipeDownloader.USER_AGENT,
+                sourceEngine = "NewPipe Fast Engine",
+                streams = streams,
+                fetchedAtMs = System.currentTimeMillis()
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun fetchViaInnerTube(videoId: String): NativeYouTubeInfo? {
         val clients = listOf(
-            Triple(
+            listOf(
                 "ANDROID_VR",
-                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-                JSONObject().apply {
-                    put("clientName", "ANDROID_VR")
-                    put("clientVersion", "1.60.19")
-                    put("deviceMake", "Oculus")
-                    put("deviceModel", "Quest 3")
-                    put("osName", "Android")
-                    put("osVersion", "12L")
-                    put("androidSdkVersion", 32)
-                    put("hl", "en")
-                    put("gl", "US")
-                }
+                "28",
+                "1.60.19",
+                "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
             ),
-            Triple(
+            listOf(
                 "IOS",
-                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-                JSONObject().apply {
-                    put("clientName", "IOS")
-                    put("clientVersion", "20.10.4")
-                    put("deviceMake", "Apple")
-                    put("deviceModel", "iPhone16,2")
-                    put("osName", "iPhone")
-                    put("osVersion", "18.3.2.22D82")
-                    put("hl", "en")
-                    put("gl", "US")
-                }
+                "5",
+                "20.10.4",
+                "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
             )
         )
 
-        for ((_, userAgent, clientJson) in clients) {
+        for (cfg in clients) {
+            val clientName = cfg[0]
+            val clientIdHeader = cfg[1]
+            val clientVersion = cfg[2]
+            val userAgent = cfg[3]
+
             try {
+                val clientJson = JSONObject().apply {
+                    put("clientName", clientName)
+                    put("clientVersion", clientVersion)
+                    put("hl", "en")
+                    put("gl", "US")
+                    if (clientName == "ANDROID_VR") {
+                        put("deviceMake", "Oculus")
+                        put("deviceModel", "Quest 3")
+                        put("osName", "Android")
+                        put("osVersion", "12L")
+                        put("androidSdkVersion", 32)
+                    } else {
+                        put("deviceMake", "Apple")
+                        put("deviceModel", "iPhone16,2")
+                        put("osName", "iPhone")
+                        put("osVersion", "18.3.2.22D82")
+                    }
+                }
+
                 val payload = JSONObject().apply {
                     put("videoId", videoId)
                     put("contentCheckOk", true)
                     put("racyCheckOk", true)
-                    put("context", JSONObject().apply {
-                        put("client", clientJson)
-                    })
+                    put("context", JSONObject().apply { put("client", clientJson) })
                 }
 
                 val conn = (URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"
-                    connectTimeout = 8000
-                    readTimeout = 10000
+                    connectTimeout = 7000
+                    readTimeout = 9000
                     doOutput = true
                     setRequestProperty("Content-Type", "application/json")
                     setRequestProperty("User-Agent", userAgent)
+                    setRequestProperty("X-YouTube-Client-Name", clientIdHeader)
+                    setRequestProperty("X-YouTube-Client-Version", clientVersion)
                     setRequestProperty("Origin", "https://www.youtube.com")
                 }
 
-                conn.outputStream.use { os ->
-                    os.write(payload.toString().toByteArray(Charsets.UTF_8))
-                }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
 
                 if (conn.responseCode != 200) {
                     conn.disconnect()
@@ -673,17 +902,16 @@ class MainActivity : FlutterActivity() {
                 parseArray("formats", true)
 
                 if (parsedStreams.isNotEmpty()) {
-                    val info = NativeYouTubeInfo(
+                    return NativeYouTubeInfo(
                         videoId = videoId,
                         title = title,
                         author = author,
                         durationSec = durationSec,
                         userAgent = userAgent,
+                        sourceEngine = "Native InnerTube",
                         streams = parsedStreams,
                         fetchedAtMs = System.currentTimeMillis()
                     )
-                    prefetchCache[videoId] = info
-                    return info
                 }
             } catch (_: Throwable) {
                 continue
@@ -692,11 +920,124 @@ class MainActivity : FlutterActivity() {
         return null
     }
 
+    private fun fetchViaYtDlpJson(url: String, videoId: String): NativeYouTubeInfo? {
+        return try {
+            val request = YoutubeDLRequest(url)
+            request.addOption("--dump-single-json")
+            request.addOption("--no-playlist")
+            request.addOption("--no-warnings")
+            request.addOption("--force-ipv4")
+            request.addOption("--socket-timeout", "15")
+            request.addOption("--cache-dir", getYtDlpCacheDir().absolutePath)
+
+            val response = YoutubeDL.getInstance().execute(request)
+            val jsonLine = response.out.trim().lines().lastOrNull { it.trim().startsWith("{") }
+                ?: return null
+            val root = JSONObject(jsonLine)
+            val title = root.optString("title", "YouTube_$videoId").ifBlank { "YouTube_$videoId" }
+            val author = root.optString("uploader", "")
+            val durationSec = root.optLong("duration", 0L)
+
+            val formats = root.optJSONArray("formats") ?: return null
+            val parsedStreams = mutableListOf<NativeStreamItem>()
+            var defaultUa = SimpleNewPipeDownloader.USER_AGENT
+
+            for (i in 0 until formats.length()) {
+                val f = formats.optJSONObject(i) ?: continue
+                val streamUrl = f.optString("url", "")
+                if (streamUrl.isBlank()) continue
+                val protocol = f.optString("protocol", "")
+                // Skip HLS/DASH manifests; keep direct HTTP/HTTPS progressive/adaptive files
+                if (protocol.contains("m3u8") || protocol.contains("dash") || streamUrl.contains(".m3u8")) continue
+
+                val vcodec = f.optString("vcodec", "none")
+                val acodec = f.optString("acodec", "none")
+                val hasVideo = vcodec.isNotBlank() && vcodec != "none"
+                val hasAudio = acodec.isNotBlank() && acodec != "none"
+                if (!hasVideo && !hasAudio) continue
+
+                val ext = f.optString("ext", "")
+                val mime = when {
+                    hasVideo && ext == "mp4" -> "video/mp4"
+                    hasVideo -> "video/$ext"
+                    ext == "m4a" || ext == "mp4" -> "audio/mp4"
+                    else -> "audio/$ext"
+                }
+
+                val height = f.optInt("height", 0)
+                val tbr = (f.optDouble("tbr", 0.0) * 1000.0).toLong()
+                val filesize = f.optLong("filesize", 0L).let {
+                    if (it > 0) it else f.optLong("filesize_approx", 0L)
+                }
+
+                val headersMap = mutableMapOf<String, String>()
+                val hdrObj = f.optJSONObject("http_headers")
+                if (hdrObj != null) {
+                    val keys = hdrObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = hdrObj.optString(k, "")
+                        if (v.isNotBlank()) {
+                            headersMap[k] = v
+                            if (k.equals("User-Agent", ignoreCase = true)) {
+                                defaultUa = v
+                            }
+                        }
+                    }
+                }
+
+                parsedStreams.add(
+                    NativeStreamItem(
+                        url = streamUrl,
+                        mimeType = mime,
+                        height = height,
+                        bitrate = tbr,
+                        contentLength = filesize,
+                        isVideo = hasVideo,
+                        isAudio = hasAudio,
+                        isMuxed = hasVideo && hasAudio,
+                        headers = headersMap
+                    )
+                )
+            }
+
+            if (parsedStreams.isEmpty()) return null
+
+            NativeYouTubeInfo(
+                videoId = videoId,
+                title = title,
+                author = author,
+                durationSec = durationSec,
+                userAgent = defaultUa,
+                sourceEngine = "Pre-Fetched Fast Cache",
+                streams = parsedStreams,
+                fetchedAtMs = System.currentTimeMillis()
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    // ==================== 4-THREAD NATIVE HTTP DOWNLOADER ====================
+
+    private fun applyStreamHeaders(
+        conn: HttpURLConnection,
+        userAgent: String,
+        extraHeaders: Map<String, String>
+    ) {
+        conn.setRequestProperty("User-Agent", userAgent)
+        for ((k, v) in extraHeaders) {
+            if (!k.equals("Accept-Encoding", ignoreCase = true) && !k.equals("Range", ignoreCase = true)) {
+                conn.setRequestProperty(k, v)
+            }
+        }
+        conn.setRequestProperty("Accept-Encoding", "identity")
+    }
+
     private fun downloadUrlNatively(
-        streamUrl: String,
+        stream: NativeStreamItem,
         userAgent: String,
         destFile: File,
-        expectedBytes: Long,
         progressBasePct: Double,
         progressWeight: Double,
         totalDisplayBytes: Long,
@@ -706,15 +1047,14 @@ class MainActivity : FlutterActivity() {
     ) {
         if (downloadCancelledByUser) throw InterruptedException("Download cancelled")
 
-        var contentLength = expectedBytes
+        var contentLength = stream.contentLength
         var supportsRange = false
-        val probeConn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+        val probeConn = (URL(stream.url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10000
             readTimeout = 15000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", userAgent)
-            setRequestProperty("Accept-Encoding", "identity")
+            applyStreamHeaders(this, userAgent, stream.headers)
             setRequestProperty("Range", "bytes=0-0")
         }
 
@@ -755,7 +1095,11 @@ class MainActivity : FlutterActivity() {
             val speedStr = formatSpeed(bytesPerSec)
 
             val effectiveTotal = if (totalDisplayBytes > 0) totalDisplayBytes else contentLength
-            val sizeStr = if (effectiveTotal > 0) formatFileSize(effectiveTotal) else formatFileSize(alreadyDownloadedOffset + cur)
+            val sizeStr = if (effectiveTotal > 0) {
+                formatFileSize(effectiveTotal)
+            } else {
+                formatFileSize(alreadyDownloadedOffset + cur)
+            }
 
             val remainingBytes = maxOf(0L, denom - cur)
             val etaSec = if (bytesPerSec > 100.0 && contentLength > 0) (remainingBytes / bytesPerSec).toLong() else -1L
@@ -814,13 +1158,12 @@ class MainActivity : FlutterActivity() {
                         var retries = 0
                         while (currentOffset <= rangeEnd && !downloadCancelledByUser && !failed.get()) {
                             try {
-                                val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                                val conn = (URL(stream.url).openConnection() as HttpURLConnection).apply {
                                     requestMethod = "GET"
                                     connectTimeout = 12000
                                     readTimeout = 20000
                                     instanceFollowRedirects = true
-                                    setRequestProperty("User-Agent", userAgent)
-                                    setRequestProperty("Accept-Encoding", "identity")
+                                    applyStreamHeaders(this, userAgent, stream.headers)
                                     setRequestProperty("Range", "bytes=$currentOffset-$rangeEnd")
                                 }
                                 val code = conn.responseCode
@@ -867,13 +1210,12 @@ class MainActivity : FlutterActivity() {
             if (err != null) throw err
             emitNativeProgress(true)
         } else {
-            val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+            val conn = (URL(stream.url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 12000
                 readTimeout = 20000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", userAgent)
-                setRequestProperty("Accept-Encoding", "identity")
+                applyStreamHeaders(this, userAgent, stream.headers)
             }
             val code = conn.responseCode
             if (code >= 400) {
@@ -911,7 +1253,7 @@ class MainActivity : FlutterActivity() {
         outDir: File
     ): String? {
         val videoId = extractYouTubeVideoId(url) ?: return null
-        val info = fetchNativeYouTubeInfo(videoId) ?: return null
+        val info = getOrStartPrefetch(url, videoId) ?: return null
 
         val safeTitle = info.title
             .replace(Regex("[\\\\/:*?\"<>|\\n\\r]"), "_")
@@ -924,7 +1266,7 @@ class MainActivity : FlutterActivity() {
 
         val audioStreams = info.streams.filter { it.isAudio && !it.isVideo }
         val bestAudio = audioStreams
-            .filter { it.mimeType.contains("audio/mp4") }
+            .filter { it.mimeType.contains("audio/mp4") || it.mimeType.contains("m4a") }
             .maxByOrNull { it.bitrate }
             ?: audioStreams.maxByOrNull { it.bitrate }
 
@@ -936,16 +1278,15 @@ class MainActivity : FlutterActivity() {
             if (mode == "audio") {
                 val chosenAudio = bestAudio ?: info.streams.firstOrNull { it.isMuxed } ?: return null
                 downloadUrlNatively(
-                    streamUrl = chosenAudio.url,
+                    stream = chosenAudio,
                     userAgent = info.userAgent,
                     destFile = tempAudio,
-                    expectedBytes = chosenAudio.contentLength,
                     progressBasePct = 0.0,
                     progressWeight = 95.0,
                     totalDisplayBytes = chosenAudio.contentLength,
                     alreadyDownloadedOffset = 0L,
                     modeLabel = modeLabel,
-                    engineLabel = "Fast Native Engine"
+                    engineLabel = info.sourceEngine
                 )
 
                 emitProcessingState("Converting to MP3...")
@@ -984,35 +1325,33 @@ class MainActivity : FlutterActivity() {
                         (if (bestAudio.contentLength > 0) bestAudio.contentLength else 0L)
 
                     downloadUrlNatively(
-                        streamUrl = chosenVideo.url,
+                        stream = chosenVideo,
                         userAgent = info.userAgent,
                         destFile = tempVideo,
-                        expectedBytes = chosenVideo.contentLength,
                         progressBasePct = 0.0,
                         progressWeight = 82.0,
                         totalDisplayBytes = estTotal,
                         alreadyDownloadedOffset = 0L,
                         modeLabel = modeLabel,
-                        engineLabel = "Fast Native Engine"
+                        engineLabel = info.sourceEngine
                     )
 
                     downloadUrlNatively(
-                        streamUrl = bestAudio.url,
+                        stream = bestAudio,
                         userAgent = info.userAgent,
                         destFile = tempAudio,
-                        expectedBytes = bestAudio.contentLength,
                         progressBasePct = 82.0,
                         progressWeight = 14.0,
                         totalDisplayBytes = estTotal,
                         alreadyDownloadedOffset = tempVideo.length(),
                         modeLabel = modeLabel,
-                        engineLabel = "Fast Native Engine"
+                        engineLabel = info.sourceEngine
                     )
 
                     emitProcessingState("Merging HD Video & Audio...")
                     val outFile = uniqueFile(outDir, safeTitle, "mp4")
                     val videoCodecArgs = if (chosenVideo.mimeType.contains("video/mp4") &&
-                        bestAudio.mimeType.contains("audio/mp4")
+                        (bestAudio.mimeType.contains("audio/mp4") || bestAudio.mimeType.contains("m4a"))
                     ) {
                         listOf("-c", "copy")
                     } else {
@@ -1038,16 +1377,15 @@ class MainActivity : FlutterActivity() {
                         .maxByOrNull { it.height } ?: return null
                     val outFile = uniqueFile(outDir, safeTitle, "mp4")
                     downloadUrlNatively(
-                        streamUrl = muxed.url,
+                        stream = muxed,
                         userAgent = info.userAgent,
                         destFile = outFile,
-                        expectedBytes = muxed.contentLength,
                         progressBasePct = 0.0,
                         progressWeight = 100.0,
                         totalDisplayBytes = muxed.contentLength,
                         alreadyDownloadedOffset = 0L,
                         modeLabel = modeLabel,
-                        engineLabel = "Fast Native Engine"
+                        engineLabel = info.sourceEngine
                     )
                     return outFile.absolutePath
                 }
@@ -1133,6 +1471,7 @@ class MainActivity : FlutterActivity() {
                 val lowerUrl = url.lowercase()
                 val isYouTube = lowerUrl.contains("youtube.com") || lowerUrl.contains("youtu.be")
 
+                // STEP 1: Fast Native Engine (NewPipeExtractor -> InnerTube -> Pre-fetched JSON -> 4-Thread Download)
                 if (isYouTube) {
                     try {
                         val nativeSaved = tryNativeYouTubeDownload(
@@ -1187,6 +1526,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
 
+                // STEP 2: Universal yt-dlp Engine (with persistent --cache-dir for speed!)
                 runYtDlpDownload(url, mode, quality, audioBitrate, modeLabel, outDir, result)
             } catch (e: Throwable) {
                 if (downloadCancelledByUser) {
@@ -1218,7 +1558,8 @@ class MainActivity : FlutterActivity() {
         quality: String,
         audioBitrate: String,
         playerClient: String?,
-        forceSingleStream: Boolean
+        forceSingleStream: Boolean,
+        useCache: Boolean
     ): YoutubeDLRequest {
         val request = YoutubeDLRequest(url)
         request.addOption("--newline")
@@ -1226,7 +1567,11 @@ class MainActivity : FlutterActivity() {
         request.addOption("--no-playlist")
         request.addOption("--no-mtime")
         request.addOption("--no-warnings")
-        request.addOption("--no-cache-dir")
+        if (useCache) {
+            request.addOption("--cache-dir", getYtDlpCacheDir().absolutePath)
+        } else {
+            request.addOption("--no-cache-dir")
+        }
         request.addOption("--force-ipv4")
         request.addOption("--socket-timeout", "20")
         request.addOption("--retries", "3")
@@ -1316,6 +1661,8 @@ class MainActivity : FlutterActivity() {
                 }
             }
 
+            // Use persistent cache on first attempt so QuickJS isn't re-run from scratch;
+            // disable cache only if retrying after a 403 error.
             val request = buildDownloadRequest(
                 url = url,
                 outDir = outDir,
@@ -1323,7 +1670,8 @@ class MainActivity : FlutterActivity() {
                 quality = quality,
                 audioBitrate = audioBitrate,
                 playerClient = attempt.first,
-                forceSingleStream = attempt.second
+                forceSingleStream = attempt.second,
+                useCache = (index == 0)
             )
 
             val processId = "dl_${System.currentTimeMillis()}_$index"
