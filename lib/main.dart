@@ -84,6 +84,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String? _prefetchedUrl;
   String? _prefetchedTitle;
   int _prefetchedDurationSec = 0;
+  String _prefetchedEngine = '';
 
   bool _isDownloading = false;
   String _downloadPhase = 'idle';
@@ -217,6 +218,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _prefetchedUrl = null;
           _prefetchedTitle = null;
           _prefetchedDurationSec = 0;
+          _prefetchedEngine = '';
         });
       }
       return;
@@ -235,6 +237,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _prefetchedUrl = url;
       _prefetchedTitle = null;
       _prefetchedDurationSec = 0;
+      _prefetchedEngine = '';
     });
 
     try {
@@ -246,6 +249,7 @@ class _HomeScreenState extends State<HomeScreen> {
           _isPrefetching = false;
           _prefetchedTitle = (res['title'] as String?) ?? '';
           _prefetchedDurationSec = (res['durationSec'] as num?)?.toInt() ?? 0;
+          _prefetchedEngine = (res['engine'] as String?) ?? '';
         });
       } else {
         setState(() => _isPrefetching = false);
@@ -1617,7 +1621,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           _isPrefetching
                               ? _t('Preparing fast link...',
                                   'فاسٹ لنک تیار ہو رہا ہے...')
-                              : '$_prefetchedTitle${_prefetchedDurationSec > 0 ? " (${_formatEta(_prefetchedDurationSec)})" : ""}',
+                              : '${_t("Instant Ready", "فوری ڈاؤن لوڈ تیار")}: $_prefetchedTitle${_prefetchedDurationSec > 0 ? " (${_formatEta(_prefetchedDurationSec)})" : ""}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
